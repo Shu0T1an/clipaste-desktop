@@ -55,8 +55,8 @@ npm run build
 cd src-tauri
 cargo test
 
-# 构建优化版独立可执行文件
-cargo build --release
+# 构建优化版独立可执行文件（内嵌前端 dist，无需启动 Vite）
+npm run tauri build -- --no-bundle
 ```
 
 ## 目录结构
