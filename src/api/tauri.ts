@@ -1,10 +1,36 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AppSettings, ClipboardItem, FilterScope, PasteResult } from "../types";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  DEFAULT_SETTINGS,
+  type AppSettings,
+  type ClipboardItem,
+  type FilterScope,
+  type IgnoredApp,
+  type PasteResult,
+  type StorageStats,
+} from "../types";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
+
+export function getWindowKind(): "main" | "settings" {
+  if (typeof window !== "undefined") {
+    const param = new URLSearchParams(window.location.search).get("window");
+    if (param === "settings") return "settings";
+  }
+  if (isTauriRuntime()) {
+    try {
+      if (getCurrentWindow().label === "settings") return "settings";
+    } catch {
+      // ignore
+    }
+  }
+  return "main";
+}
+
+let mockSettings: AppSettings = { ...DEFAULT_SETTINGS };
 
 let mockItems: ClipboardItem[] = [
   {
@@ -196,11 +222,11 @@ export async function listItems(params: {
   });
 }
 
-export async function pasteItem(id: string): Promise<PasteResult> {
+export async function pasteItem(id: string, plainText = false): Promise<PasteResult> {
   if (!isTauriRuntime()) {
     return { pasted: false, copied: true, message: "浏览器预览模式" };
   }
-  return invoke<PasteResult>("paste_item", { id });
+  return invoke<PasteResult>("paste_item", { id, plainText });
 }
 
 export async function copyItem(id: string): Promise<boolean> {
@@ -227,27 +253,66 @@ export async function deleteItem(id: string): Promise<boolean> {
 }
 
 export async function clearUnpinned(): Promise<number> {
-  if (!isTauriRuntime()) return 0;
+  if (!isTauriRuntime()) {
+    const before = mockItems.length;
+    mockItems = mockItems.filter((it) => it.isFavorite);
+    return before - mockItems.length;
+  }
   return invoke<number>("clear_unpinned");
 }
 
 export async function getSettings(): Promise<AppSettings> {
   if (!isTauriRuntime()) {
-    return {
-      theme: "light",
-      accentColor: "#4D80E8",
-      isPinned: false,
-      isPaused: false,
-      hotkey: "Ctrl+Shift+V",
-      quickPasteModifier: "Alt",
-    };
+    return { ...mockSettings };
   }
   return invoke<AppSettings>("get_settings");
 }
 
+export async function getResolvedTheme(): Promise<"light" | "dark"> {
+  if (!isTauriRuntime()) {
+    if (mockSettings.theme === "dark") return "dark";
+    if (mockSettings.theme === "light") return "light";
+    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  const res = await invoke<string>("get_resolved_theme");
+  return res === "dark" ? "dark" : "light";
+}
+
 export async function updateSettings(settings: AppSettings): Promise<AppSettings> {
-  if (!isTauriRuntime()) return settings;
+  if (!isTauriRuntime()) {
+    mockSettings = { ...settings };
+    return mockSettings;
+  }
   return invoke<AppSettings>("update_settings", { settings });
+}
+
+export async function getStorageStats(): Promise<StorageStats> {
+  if (!isTauriRuntime()) {
+    return {
+      totalCount: 248,
+      favoriteCount: 16,
+      attachmentBytes: 18_400_000,
+      dataDir: "%LOCALAPPDATA%\\ClipasteWindows\\",
+    };
+  }
+  return invoke<StorageStats>("get_storage_stats");
+}
+
+export async function openDataDir(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_data_dir");
+}
+
+export async function pickIgnoredApp(): Promise<IgnoredApp | null> {
+  if (!isTauriRuntime()) {
+    return { name: "KeePassXC", exePath: "C:\\Program Files\\KeePassXC\\KeePassXC.exe" };
+  }
+  return invoke<IgnoredApp | null>("pick_ignored_app");
+}
+
+export async function openSettingsWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("open_settings");
 }
 
 export async function hidePanel(force = false): Promise<void> {
@@ -260,21 +325,54 @@ export async function quitApp(): Promise<void> {
   await invoke("quit_app");
 }
 
+export async function minimizeCurrentWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await getCurrentWindow().minimize();
+}
+
+export async function hideCurrentWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await getCurrentWindow().hide();
+}
+
 export async function subscribeEvents(handlers: {
-  onNewItem: (item: ClipboardItem) => void;
-  onUpdatedItem: (item: ClipboardItem) => void;
-  onDeletedItem: (id: string) => void;
-  onCleared: () => void;
-  onSettingsChanged: (settings: AppSettings) => void;
-  onPanelShown: () => void;
+  onNewItem?: (item: ClipboardItem) => void;
+  onUpdatedItem?: (item: ClipboardItem) => void;
+  onDeletedItem?: (id: string) => void;
+  onCleared?: () => void;
+  onSettingsChanged?: (settings: AppSettings) => void;
+  onPanelShown?: () => void;
+  onSettingsOpened?: () => void;
 }): Promise<UnlistenFn[]> {
   if (!isTauriRuntime()) return [];
-  return Promise.all([
-    listen<ClipboardItem>("clipboard:new", (e) => handlers.onNewItem(e.payload)),
-    listen<ClipboardItem>("clipboard:updated", (e) => handlers.onUpdatedItem(e.payload)),
-    listen<string>("clipboard:deleted", (e) => handlers.onDeletedItem(e.payload)),
-    listen("clipboard:cleared", () => handlers.onCleared()),
-    listen<AppSettings>("settings:changed", (e) => handlers.onSettingsChanged(e.payload)),
-    listen("panel:shown", () => handlers.onPanelShown()),
-  ]);
+  const subs: Promise<UnlistenFn>[] = [];
+  if (handlers.onNewItem) {
+    const fn = handlers.onNewItem;
+    subs.push(listen<ClipboardItem>("clipboard:new", (e) => fn(e.payload)));
+  }
+  if (handlers.onUpdatedItem) {
+    const fn = handlers.onUpdatedItem;
+    subs.push(listen<ClipboardItem>("clipboard:updated", (e) => fn(e.payload)));
+  }
+  if (handlers.onDeletedItem) {
+    const fn = handlers.onDeletedItem;
+    subs.push(listen<string>("clipboard:deleted", (e) => fn(e.payload)));
+  }
+  if (handlers.onCleared) {
+    const fn = handlers.onCleared;
+    subs.push(listen("clipboard:cleared", () => fn()));
+  }
+  if (handlers.onSettingsChanged) {
+    const fn = handlers.onSettingsChanged;
+    subs.push(listen<AppSettings>("settings:changed", (e) => fn(e.payload)));
+  }
+  if (handlers.onPanelShown) {
+    const fn = handlers.onPanelShown;
+    subs.push(listen("panel:shown", () => fn()));
+  }
+  if (handlers.onSettingsOpened) {
+    const fn = handlers.onSettingsOpened;
+    subs.push(listen("settings:opened", () => fn()));
+  }
+  return Promise.all(subs);
 }

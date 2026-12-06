@@ -27,8 +27,9 @@ interface ClipboardCardProps {
   selected: boolean;
   searchQuery: string;
   quickPasteModifier: "Alt" | "Ctrl";
+  singleClickPaste: boolean;
   onSelect: (id: string) => void;
-  onPaste: (id: string) => void;
+  onPaste: (id: string, plainText?: boolean) => void;
   onCopyOnly: (id: string) => void;
   onToggleFavorite: (id: string) => void;
   onDelete: (id: string) => void;
@@ -73,6 +74,7 @@ export const ClipboardCard: React.FC<ClipboardCardProps> = ({
   selected,
   searchQuery,
   quickPasteModifier,
+  singleClickPaste,
   onSelect,
   onPaste,
   onCopyOnly,
@@ -185,9 +187,18 @@ export const ClipboardCard: React.FC<ClipboardCardProps> = ({
     <article
       className={`clip-card ${selected ? "selected" : ""}`}
       data-card-id={item.id}
-      onClick={() => onSelect(item.id)}
-      onDoubleClick={() => onPaste(item.id)}
-      title={`双击或按 Enter 粘贴 · 来源：${item.sourceAppName || "未知应用"}`}
+      onClick={(e) => {
+        onSelect(item.id);
+        if (singleClickPaste) {
+          onPaste(item.id, e.shiftKey);
+        }
+      }}
+      onDoubleClick={(e) => {
+        if (!singleClickPaste) {
+          onPaste(item.id, e.shiftKey);
+        }
+      }}
+      title={`${singleClickPaste ? "单击" : "双击"}或按 Enter 粘贴 · 来源：${item.sourceAppName || "未知应用"}`}
     >
       <div className="card-header" style={{ backgroundColor: headerColor }}>
         <div className="app-icon-badge" title={item.sourceAppName || "未知应用"}>

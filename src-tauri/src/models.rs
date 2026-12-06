@@ -82,28 +82,89 @@ pub struct QueryParams {
     pub offset: Option<usize>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IgnoredApp {
+    pub name: String,
+    pub exe_path: String,
+}
+
+impl Default for IgnoredApp {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            exe_path: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
-    pub theme: String,        // "light" | "dark" | "system"
-    pub accent_color: String, // hex e.g. "#4D80E8"
+    pub theme: String,                // "system" | "light" | "dark"
+    pub accent_color: String,         // hex e.g. "#4D80E8"
     pub is_pinned: bool,
     pub is_paused: bool,
-    pub hotkey: String,
+    pub hotkey: String,               // e.g. "Ctrl+Shift+V"
     pub quick_paste_modifier: String, // "Alt" | "Ctrl"
+    pub plain_text_modifier: String,  // "Shift" | "Ctrl" | "Alt"
+    pub launch_at_login: bool,
+    pub hide_tray_icon: bool,
+    pub language: String,             // "zh-CN" | "en-US"
+    pub copy_sound: bool,
+    pub single_click_paste: bool,
+    pub retention_period: String,     // "1d" | "3d" | "1w" | "1m" | "6m" | "1y" | "unlimited"
+    pub max_history_count: usize,     // 100 | 300 | 500 | 1000 | 2000 | 0 (unlimited)
+    pub shortcut_toggle_favorite: String,
+    pub shortcut_clear_history: String,
+    pub ignored_apps: Vec<IgnoredApp>,
+    pub auto_paste_on_activate: bool,
+    pub move_to_top_after_paste: bool,
+    pub clear_search_on_open: bool,
+    pub auto_focus_first_on_open: bool,
+    pub require_ctrl_to_delete: bool,
+    pub default_paste_format: String, // "original" | "plain"
+    pub show_smart_filters: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: "light".to_string(),
+            theme: "system".to_string(),
             accent_color: "#4D80E8".to_string(),
             is_pinned: false,
             is_paused: false,
             hotkey: "Ctrl+Shift+V".to_string(),
             quick_paste_modifier: "Alt".to_string(),
+            plain_text_modifier: "Shift".to_string(),
+            launch_at_login: false,
+            hide_tray_icon: false,
+            language: "zh-CN".to_string(),
+            copy_sound: true,
+            single_click_paste: false,
+            retention_period: "1m".to_string(),
+            max_history_count: 500,
+            shortcut_toggle_favorite: "Ctrl+D".to_string(),
+            shortcut_clear_history: "Ctrl+Shift+Delete".to_string(),
+            ignored_apps: Vec::new(),
+            auto_paste_on_activate: true,
+            move_to_top_after_paste: true,
+            clear_search_on_open: false,
+            auto_focus_first_on_open: true,
+            require_ctrl_to_delete: false,
+            default_paste_format: "original".to_string(),
+            show_smart_filters: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStats {
+    pub total_count: usize,
+    pub favorite_count: usize,
+    pub attachment_bytes: u64,
+    pub data_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

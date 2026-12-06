@@ -22,13 +22,70 @@ export interface ClipboardItem {
   updatedAt: number;
 }
 
+export interface IgnoredApp {
+  name: string;
+  exePath: string;
+}
+
 export interface AppSettings {
-  theme: "light" | "dark";
+  theme: "system" | "light" | "dark";
   accentColor: string;
   isPinned: boolean;
   isPaused: boolean;
   hotkey: string;
   quickPasteModifier: "Alt" | "Ctrl";
+  plainTextModifier: "Shift" | "Ctrl" | "Alt";
+  launchAtLogin: boolean;
+  hideTrayIcon: boolean;
+  language: "zh-CN" | "en-US";
+  copySound: boolean;
+  singleClickPaste: boolean;
+  retentionPeriod: "1d" | "3d" | "1w" | "1m" | "6m" | "1y" | "unlimited";
+  maxHistoryCount: number; // 100 | 300 | 500 | 1000 | 2000 | 0
+  shortcutToggleFavorite: string;
+  shortcutClearHistory: string;
+  ignoredApps: IgnoredApp[];
+  autoPasteOnActivate: boolean;
+  moveToTopAfterPaste: boolean;
+  clearSearchOnOpen: boolean;
+  autoFocusFirstOnOpen: boolean;
+  requireCtrlToDelete: boolean;
+  defaultPasteFormat: "original" | "plain";
+  showSmartFilters: boolean;
+}
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  theme: "system",
+  accentColor: "#4D80E8",
+  isPinned: false,
+  isPaused: false,
+  hotkey: "Ctrl+Shift+V",
+  quickPasteModifier: "Alt",
+  plainTextModifier: "Shift",
+  launchAtLogin: false,
+  hideTrayIcon: false,
+  language: "zh-CN",
+  copySound: true,
+  singleClickPaste: false,
+  retentionPeriod: "1m",
+  maxHistoryCount: 500,
+  shortcutToggleFavorite: "Ctrl+D",
+  shortcutClearHistory: "Ctrl+Shift+Delete",
+  ignoredApps: [],
+  autoPasteOnActivate: true,
+  moveToTopAfterPaste: true,
+  clearSearchOnOpen: false,
+  autoFocusFirstOnOpen: true,
+  requireCtrlToDelete: false,
+  defaultPasteFormat: "original",
+  showSmartFilters: true,
+};
+
+export interface StorageStats {
+  totalCount: number;
+  favoriteCount: number;
+  attachmentBytes: number;
+  dataDir: string;
 }
 
 export interface PasteResult {
@@ -38,14 +95,14 @@ export interface PasteResult {
 }
 
 export const ACCENT_PRESETS: ReadonlyArray<{ name: string; hex: string }> = [
-  { name: "Blue", hex: "#4D80E8" },
   { name: "Purple", hex: "#7D57E8" },
+  { name: "Blue", hex: "#4D80E8" },
   { name: "Indigo", hex: "#4066D6" },
+  { name: "Brown", hex: "#B38752" },
   { name: "Cyan", hex: "#40BDD9" },
   { name: "Teal", hex: "#299E8F" },
   { name: "Orange", hex: "#FA871F" },
   { name: "Pink", hex: "#E85994" },
   { name: "Red", hex: "#F55C6E" },
-  { name: "Brown", hex: "#B38752" },
   { name: "Gray", hex: "#8C8275" },
 ];

@@ -6,9 +6,11 @@ use chrono::Utc;
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
-use crate::models::{AppSettings, ClipboardItem, ContentType, NewClipboardItem, QueryParams};
+use crate::models::{
+    AppSettings, ClipboardItem, ContentType, NewClipboardItem, QueryParams, StorageStats,
+};
 
-const MAX_UNPINNED_ITEMS: usize = 500;
+const DEFAULT_MAX_UNPINNED_ITEMS: usize = 500;
 
 pub struct Storage {
     conn: Mutex<Connection>,
@@ -116,6 +118,15 @@ impl Storage {
 
     /// Insert a new clipboard item or bump existing item with the same `content_hash`.
     pub fn upsert_item(&self, new_item: NewClipboardItem) -> Result<ClipboardItem, String> {
+        self.upsert_item_with_policy(new_item, DEFAULT_MAX_UNPINNED_ITEMS, "unlimited")
+    }
+
+    pub fn upsert_item_with_policy(
+        &self,
+        new_item: NewClipboardItem,
+        max_unpinned_count: usize,
+        retention_period: &str,
+    ) -> Result<ClipboardItem, String> {
         let now = Utc::now().timestamp_millis();
         let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
 
@@ -192,10 +203,51 @@ impl Storage {
         )
         .map_err(|e| format!("insert item: {e}"))?;
 
-        self.enforce_retention_locked(&conn)?;
+        self.enforce_retention_locked(&conn, max_unpinned_count, retention_period)?;
 
         Self::fetch_by_id_locked(&conn, &id)?
             .ok_or_else(|| "inserted item disappeared".to_string())
+    }
+
+    pub fn apply_retention_policy(
+        &self,
+        max_unpinned_count: usize,
+        retention_period: &str,
+    ) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        self.enforce_retention_locked(&conn, max_unpinned_count, retention_period)
+    }
+
+    pub fn get_stats(&self) -> Result<StorageStats, String> {
+        let conn = self.conn.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let total_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM clipboard_items", [], |r| r.get(0))
+            .unwrap_or(0);
+        let favorite_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM clipboard_items WHERE is_favorite = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let mut attachment_bytes = 0u64;
+        if let Ok(entries) = fs::read_dir(&self.attachments_dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        attachment_bytes += meta.len();
+                    }
+                }
+            }
+        }
+
+        Ok(StorageStats {
+            total_count: total_count.max(0) as usize,
+            favorite_count: favorite_count.max(0) as usize,
+            attachment_bytes,
+            data_dir: self.data_dir.to_string_lossy().to_string(),
+        })
     }
 
     pub fn list_items(&self, query: &QueryParams) -> Result<Vec<ClipboardItem>, String> {
@@ -358,31 +410,92 @@ impl Storage {
         Ok(())
     }
 
-    fn enforce_retention_locked(&self, conn: &Connection) -> Result<(), String> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, image_file FROM clipboard_items
-                 WHERE is_favorite = 0
-                 ORDER BY updated_at DESC
-                 LIMIT -1 OFFSET ?1",
-            )
-            .map_err(|e| format!("prepare retention: {e}"))?;
+    fn retention_cutoff_ms(retention_period: &str, now_ms: i64) -> Option<i64> {
+        const DAY_MS: i64 = 86_400_000;
+        let days = match retention_period {
+            "1d" => 1,
+            "3d" => 3,
+            "1w" => 7,
+            "1m" => 30,
+            "6m" => 180,
+            "1y" => 365,
+            _ => return None,
+        };
+        Some(now_ms - days * DAY_MS)
+    }
 
-        let victims: Vec<(String, Option<String>)> = stmt
-            .query_map(params![MAX_UNPINNED_ITEMS as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .map_err(|e| format!("query retention: {e}"))?
-            .filter_map(Result::ok)
-            .collect();
+    fn enforce_retention_locked(
+        &self,
+        conn: &Connection,
+        max_unpinned_count: usize,
+        retention_period: &str,
+    ) -> Result<usize, String> {
+        let mut deleted_total = 0usize;
+        let now_ms = Utc::now().timestamp_millis();
 
-        for (id, img) in victims {
-            let _ = conn.execute("DELETE FROM clipboard_items WHERE id = ?1", params![id]);
-            if let Some(file_name) = img {
-                let _ = fs::remove_file(self.attachments_dir.join(file_name));
+        // 1. Time-based expiration (unpinned only)
+        if let Some(cutoff_ms) = Self::retention_cutoff_ms(retention_period, now_ms) {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, image_file FROM clipboard_items
+                     WHERE is_favorite = 0 AND updated_at < ?1",
+                )
+                .map_err(|e| format!("prepare time retention: {e}"))?;
+
+            let expired: Vec<(String, Option<String>)> = stmt
+                .query_map(params![cutoff_ms], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| format!("query time retention: {e}"))?
+                .filter_map(Result::ok)
+                .collect();
+
+            for (id, img) in expired {
+                if conn
+                    .execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
+                    .unwrap_or(0)
+                    > 0
+                {
+                    deleted_total += 1;
+                }
+                if let Some(file_name) = img {
+                    let _ = fs::remove_file(self.attachments_dir.join(file_name));
+                }
             }
         }
-        Ok(())
+
+        // 2. Count-based limit (max_unpinned_count == 0 means unlimited)
+        if max_unpinned_count > 0 {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, image_file FROM clipboard_items
+                     WHERE is_favorite = 0
+                     ORDER BY updated_at DESC, rowid DESC
+                     LIMIT -1 OFFSET ?1",
+                )
+                .map_err(|e| format!("prepare count retention: {e}"))?;
+
+            let victims: Vec<(String, Option<String>)> = stmt
+                .query_map(params![max_unpinned_count as i64], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .map_err(|e| format!("query count retention: {e}"))?
+                .filter_map(Result::ok)
+                .collect();
+
+            for (id, img) in victims {
+                if conn
+                    .execute("DELETE FROM clipboard_items WHERE id = ?1", params![id])
+                    .unwrap_or(0)
+                    > 0
+                {
+                    deleted_total += 1;
+                }
+                if let Some(file_name) = img {
+                    let _ = fs::remove_file(self.attachments_dir.join(file_name));
+                }
+            }
+        }
+
+        Ok(deleted_total)
     }
 
     fn fetch_by_id_locked(conn: &Connection, id: &str) -> Result<Option<ClipboardItem>, String> {
@@ -515,6 +628,34 @@ mod tests {
         assert_eq!(all[0].id, item1.id);
         assert!(all[0].is_favorite);
         assert_ne!(item1.id, item2.id);
+
+        // Test max_unpinned_count retention keeps favorites intact
+        for idx in 0..4 {
+            let txt = format!("extra item {idx}");
+            store
+                .upsert_item_with_policy(
+                    NewClipboardItem {
+                        content_hash: compute_hash("text", txt.as_bytes()),
+                        content_type: ContentType::Text,
+                        plain_text: Some(txt.clone()),
+                        text_preview: txt,
+                        image_png_bytes: None,
+                        image_width: None,
+                        image_height: None,
+                        file_paths: vec![],
+                        source_app_name: None,
+                        source_exe_path: None,
+                        source_icon_file: None,
+                        dominant_color_hex: None,
+                    },
+                    2,
+                    "unlimited",
+                )
+                .unwrap();
+        }
+        let stats = store.get_stats().unwrap();
+        assert_eq!(stats.favorite_count, 1);
+        assert_eq!(stats.total_count, 3); // 2 unpinned + 1 favorite
 
         let _ = fs::remove_dir_all(temp_dir);
     }

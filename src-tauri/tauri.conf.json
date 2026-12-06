@@ -23,6 +23,21 @@
         "skipTaskbar": true,
         "shadow": false,
         "visible": false
+      },
+      {
+        "label": "settings",
+        "title": "Clipaste 设置",
+        "url": "index.html?window=settings",
+        "width": 860,
+        "height": 660,
+        "minWidth": 780,
+        "minHeight": 580,
+        "resizable": true,
+        "decorations": false,
+        "transparent": false,
+        "center": true,
+        "shadow": true,
+        "visible": false
       }
     ],
     "security": {

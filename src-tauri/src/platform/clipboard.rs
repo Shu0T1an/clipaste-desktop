@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -21,13 +22,14 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
+    PostMessageW, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
 };
 
 use crate::classifier::{classify_text, compute_hash, make_text_preview};
@@ -35,9 +37,14 @@ use crate::models::{ClipboardItem, ContentType, NewClipboardItem};
 use crate::platform::app_icon::extract_source_app_info;
 
 const HOTKEY_TOGGLE_ID: i32 = 1;
+const WM_APP_REBIND_HOTKEY: u32 = WM_APP + 1;
 
 static LAST_SELF_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
 static LAST_PROCESSED_SEQ: AtomicU32 = AtomicU32::new(0);
+static LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
+static CURRENT_HOTKEY: OnceLock<Mutex<(HOT_KEY_MODIFIERS, u32)>> = OnceLock::new();
+static PENDING_REBIND_TX: OnceLock<Mutex<Option<mpsc::Sender<Result<(), String>>>>> =
+    OnceLock::new();
 
 static FMT_PNG: OnceLock<u32> = OnceLock::new();
 static FMT_SELF_WRITE: OnceLock<u32> = OnceLock::new();
@@ -71,25 +78,133 @@ pub enum MonitorEvent {
 
 struct ListenerContext {
     paused: Arc<AtomicBool>,
+    ignored_exes: Arc<RwLock<HashSet<String>>>,
     icons_dir: std::path::PathBuf,
     callback: Box<dyn Fn(MonitorEvent) + Send + Sync>,
 }
 
 static LISTENER_CTX: OnceLock<ListenerContext> = OnceLock::new();
 
+/// Parse a human shortcut like `"Ctrl+Shift+V"` into `(HOT_KEY_MODIFIERS, vk)`.
+pub fn parse_hotkey(shortcut: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
+    let mut mods = HOT_KEY_MODIFIERS(0);
+    let mut vk: Option<u32> = None;
+
+    for raw_part in shortcut.split('+') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "shift" => mods |= MOD_SHIFT,
+            "alt" | "option" => mods |= MOD_ALT,
+            "win" | "super" | "meta" => {
+                return Err("为避免与系统 Win+V 冲突，全局快捷键请使用 Ctrl / Alt / Shift 组合".to_string());
+            }
+            "space" => vk = Some(0x20),
+            "enter" | "return" => vk = Some(0x0D),
+            "tab" => vk = Some(0x09),
+            "esc" | "escape" => vk = Some(0x1B),
+            "backspace" => vk = Some(0x08),
+            "delete" | "del" => vk = Some(0x2E),
+            "insert" | "ins" => vk = Some(0x2D),
+            "home" => vk = Some(0x24),
+            "end" => vk = Some(0x23),
+            "pageup" => vk = Some(0x21),
+            "pagedown" => vk = Some(0x22),
+            "up" | "arrowup" => vk = Some(0x26),
+            "down" | "arrowdown" => vk = Some(0x28),
+            "left" | "arrowleft" => vk = Some(0x25),
+            "right" | "arrowright" => vk = Some(0x27),
+            "[" | "bracketleft" => vk = Some(0xDB),
+            "]" | "bracketright" => vk = Some(0xDD),
+            "\\" | "backslash" => vk = Some(0xDC),
+            ";" | "semicolon" => vk = Some(0xBA),
+            "'" | "quote" => vk = Some(0xDE),
+            "," | "comma" => vk = Some(0xBC),
+            "." | "period" => vk = Some(0xBE),
+            "/" | "slash" => vk = Some(0xBF),
+            "`" | "backquote" => vk = Some(0xC0),
+            "-" | "minus" => vk = Some(0xBD),
+            "=" | "equal" => vk = Some(0xBB),
+            other => {
+                if let Some(fnum) = other.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
+                    if (1..=12).contains(&fnum) {
+                        vk = Some(0x6F + fnum);
+                        continue;
+                    }
+                }
+                if other.len() == 1 {
+                    let ch = other.chars().next().unwrap().to_ascii_uppercase();
+                    if ch.is_ascii_alphanumeric() {
+                        vk = Some(ch as u32);
+                        continue;
+                    }
+                }
+                return Err(format!("不支持的按键: {part}"));
+            }
+        }
+    }
+
+    let key = vk.ok_or_else(|| "快捷键缺少主键（例如 V）".to_string())?;
+    if mods.0 == 0 {
+        return Err("全局快捷键至少需要一个修饰键（Ctrl / Alt / Shift）".to_string());
+    }
+    Ok((mods, key))
+}
+
+/// Rebind the active global hotkey on the Win32 listener thread.
+pub fn rebind_global_hotkey(shortcut: &str) -> Result<(), String> {
+    let (mods, vk) = parse_hotkey(shortcut)?;
+    let hwnd_raw = LISTENER_HWND.load(Ordering::SeqCst);
+    if hwnd_raw == 0 {
+        return Ok(());
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let pending = PENDING_REBIND_TX.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = pending.lock() {
+        *guard = Some(tx);
+    }
+
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    let posted = unsafe {
+        PostMessageW(
+            hwnd,
+            WM_APP_REBIND_HOTKEY,
+            WPARAM(mods.0 as usize),
+            LPARAM(vk as isize),
+        )
+    };
+    if posted.is_err() {
+        return Err("发送热键重绑定消息失败".to_string());
+    }
+
+    rx.recv_timeout(Duration::from_millis(800))
+        .unwrap_or_else(|_| Err("热键重绑定超时".to_string()))
+}
+
 /// Start the dedicated Win32 message-only window thread that listens to:
 /// 1. `WM_CLIPBOARDUPDATE` (event-driven system clipboard monitoring)
-/// 2. `WM_HOTKEY` (`Ctrl+Shift+V` global toggle shortcut)
+/// 2. `WM_HOTKEY` (global toggle shortcut)
 pub fn start_clipboard_and_hotkey_thread(
     paused: Arc<AtomicBool>,
+    ignored_exes: Arc<RwLock<HashSet<String>>>,
+    initial_hotkey: String,
     icons_dir: std::path::PathBuf,
     on_event: impl Fn(MonitorEvent) + Send + Sync + 'static,
 ) -> Result<(), String> {
     let _ = LISTENER_CTX.set(ListenerContext {
         paused,
+        ignored_exes,
         icons_dir,
         callback: Box::new(on_event),
     });
+
+    let (init_mods, init_vk) =
+        parse_hotkey(&initial_hotkey).unwrap_or((MOD_CONTROL | MOD_SHIFT, b'V' as u32));
+    let _ = CURRENT_HOTKEY.set(Mutex::new((init_mods, init_vk)));
 
     // Initialize sequence baseline so we don't duplicate pre-existing noise on boot unless desired
     LAST_PROCESSED_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
@@ -127,14 +242,14 @@ pub fn start_clipboard_and_hotkey_thread(
                 Err(_) => return,
             };
 
+            LISTENER_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
             let _ = AddClipboardFormatListener(hwnd);
 
-            // Register global hotkey: Ctrl+Shift+V (never touches Win+V)
             let _ = RegisterHotKey(
                 hwnd,
                 HOTKEY_TOGGLE_ID,
-                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                b'V' as u32,
+                init_mods | MOD_NOREPEAT,
+                init_vk,
             );
 
             let mut msg = MSG::default();
@@ -145,6 +260,7 @@ pub fn start_clipboard_and_hotkey_thread(
 
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
             let _ = RemoveClipboardFormatListener(hwnd);
+            LISTENER_HWND.store(0, Ordering::SeqCst);
             CoUninitialize();
         })
         .map_err(|e| format!("spawn clipboard thread: {e}"))?;
@@ -170,6 +286,43 @@ unsafe extern "system" fn message_wnd_proc(
                     (ctx.callback)(MonitorEvent::HotkeyPressed {
                         foreground_hwnd: fg,
                     });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_REBIND_HOTKEY => {
+            let new_mods = HOT_KEY_MODIFIERS(wparam.0 as u32);
+            let new_vk = lparam.0 as u32;
+            let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+            let result = if RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, new_mods | MOD_NOREPEAT, new_vk)
+                .is_ok()
+            {
+                if let Some(cur) = CURRENT_HOTKEY.get() {
+                    if let Ok(mut guard) = cur.lock() {
+                        *guard = (new_mods, new_vk);
+                    }
+                }
+                Ok(())
+            } else {
+                // Restore previous working hotkey if new one conflicts
+                if let Some(cur) = CURRENT_HOTKEY.get() {
+                    if let Ok(guard) = cur.lock() {
+                        let _ = RegisterHotKey(
+                            hwnd,
+                            HOTKEY_TOGGLE_ID,
+                            guard.0 | MOD_NOREPEAT,
+                            guard.1,
+                        );
+                    }
+                }
+                Err("快捷键已被其他程序占用，请更换组合键".to_string())
+            };
+
+            if let Some(pending) = PENDING_REBIND_TX.get() {
+                if let Ok(mut guard) = pending.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(result);
+                    }
                 }
             }
             LRESULT(0)
@@ -290,6 +443,23 @@ unsafe fn read_clipboard_locked(icons_dir: &Path) -> Result<Option<NewClipboardI
         GetForegroundWindow()
     };
     let source_info = extract_source_app_info(source_hwnd, icons_dir);
+
+    // 2.5 Check user-configured Ignored Apps list
+    if let (Some(exe), Some(ctx)) = (source_info.exe_path.as_deref(), LISTENER_CTX.get()) {
+        if let Ok(ignored) = ctx.ignored_exes.read() {
+            if !ignored.is_empty() {
+                let exe_lower = exe.to_ascii_lowercase();
+                let name_lower = Path::new(&exe_lower)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if ignored.contains(&exe_lower) || (!name_lower.is_empty() && ignored.contains(&name_lower)) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
 
     // 3. Priority A: File list (CF_HDROP)
     if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
@@ -623,6 +793,20 @@ pub fn write_item_to_clipboard(item: &ClipboardItem, attachments_dir: &Path) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_valid_and_rejects_invalid_hotkeys() {
+        let (m, vk) = parse_hotkey("Ctrl+Shift+V").unwrap();
+        assert_eq!(m, MOD_CONTROL | MOD_SHIFT);
+        assert_eq!(vk, b'V' as u32);
+
+        let (m2, vk2) = parse_hotkey("Alt+Space").unwrap();
+        assert_eq!(m2, MOD_ALT);
+        assert_eq!(vk2, 0x20);
+
+        assert!(parse_hotkey("Win+V").is_err());
+        assert!(parse_hotkey("V").is_err());
+    }
 
     #[test]
     fn write_text_and_image_roundtrip_sets_self_write_guard() {

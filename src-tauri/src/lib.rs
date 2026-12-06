@@ -4,14 +4,15 @@ mod models;
 mod platform;
 mod storage;
 
+use std::collections::HashSet;
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
-
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, WAIT_OBJECT_0};
@@ -20,12 +21,17 @@ use windows::Win32::System::Threading::{
     INFINITE,
 };
 
-use crate::models::{AppSettings, ClipboardItem, PasteResult, QueryParams};
+use crate::models::{
+    AppSettings, ClipboardItem, IgnoredApp, PasteResult, QueryParams, StorageStats,
+};
 use crate::platform::clipboard::{
-    capture_if_changed, read_current_clipboard, start_clipboard_and_hotkey_thread,
-    write_item_to_clipboard, MonitorEvent,
+    capture_if_changed, read_current_clipboard, rebind_global_hotkey,
+    start_clipboard_and_hotkey_thread, write_item_to_clipboard, MonitorEvent,
 };
 use crate::platform::paste::hide_restore_and_paste;
+use crate::platform::system::{
+    is_windows_dark_theme, open_directory_in_explorer, pick_executable_dialog, set_launch_at_login,
+};
 use crate::platform::vibrancy::apply_acrylic;
 use crate::platform::window_pos::{get_foreground_hwnd_raw, hide_panel_hwnd, show_bottom_panel};
 use crate::storage::Storage;
@@ -35,10 +41,28 @@ pub struct AppState {
     pub settings: Mutex<AppSettings>,
     pub paused: Arc<AtomicBool>,
     pub pinned: Arc<AtomicBool>,
+    pub ignored_exes: Arc<RwLock<HashSet<String>>>,
+    pub tray_icon: Mutex<Option<TrayIcon>>,
     pub panel_visible: Arc<AtomicBool>,
     pub last_shown_ms: Arc<AtomicI64>,
     pub previous_hwnd: Arc<AtomicIsize>,
     pub panel_hwnd: Arc<AtomicIsize>,
+}
+
+fn build_ignored_set(apps: &[IgnoredApp]) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for app in apps {
+        let lower = app.exe_path.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            set.insert(lower.clone());
+            if let Some(file_name) = Path::new(&lower).file_name().and_then(|s| s.to_str()) {
+                if !file_name.is_empty() {
+                    set.insert(file_name.to_string());
+                }
+            }
+        }
+    }
+    set
 }
 
 fn ensure_single_instance_or_activate() -> bool {
@@ -84,7 +108,11 @@ fn spawn_activate_watcher(app: AppHandle) {
 }
 
 fn resolve_dark_mode(theme: &str) -> bool {
-    theme == "dark"
+    match theme {
+        "dark" => true,
+        "light" => false,
+        _ => is_windows_dark_theme(),
+    }
 }
 
 fn show_panel_internal(app: &AppHandle, captured_fg: Option<isize>) {
@@ -98,7 +126,16 @@ fn show_panel_internal(app: &AppHandle, captured_fg: Option<isize>) {
     // Catch up any missed clipboard change right before showing
     if !state.paused.load(Ordering::Relaxed) {
         if let Some(new_item) = capture_if_changed(state.storage.icons_dir()) {
-            if let Ok(saved) = state.storage.upsert_item(new_item) {
+            let (max_count, retention) = state
+                .settings
+                .lock()
+                .map(|s| (s.max_history_count, s.retention_period.clone()))
+                .unwrap_or((500, "1m".to_string()));
+            if let Ok(saved) =
+                state
+                    .storage
+                    .upsert_item_with_policy(new_item, max_count, &retention)
+            {
                 let _ = app.emit("clipboard:new", saved);
             }
         }
@@ -148,6 +185,16 @@ fn toggle_panel_internal(app: &AppHandle, captured_fg: Option<isize>) {
     }
 }
 
+fn open_settings_internal(app: &AppHandle) {
+    hide_panel_internal(app, true);
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        let _ = win.emit("settings:opened", ());
+    }
+}
+
 #[tauri::command]
 fn list_items(state: State<'_, AppState>, query: QueryParams) -> Result<Vec<ClipboardItem>, String> {
     state.storage.list_items(&query)
@@ -158,15 +205,37 @@ fn paste_item(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    plain_text: Option<bool>,
 ) -> Result<PasteResult, String> {
-    let item = state
+    let mut item = state
         .storage
         .get_item(&id)?
         .ok_or_else(|| "记录不存在".to_string())?;
 
+    let (auto_paste, move_to_top, default_plain) = state
+        .settings
+        .lock()
+        .map(|s| {
+            (
+                s.auto_paste_on_activate,
+                s.move_to_top_after_paste,
+                s.default_paste_format == "plain",
+            )
+        })
+        .unwrap_or((true, true, false));
+
+    let force_plain = plain_text.unwrap_or(false) || default_plain;
+    if force_plain && item.content_type == crate::models::ContentType::File && !item.file_paths.is_empty() {
+        let paths_text = item.file_paths.join("\r\n");
+        item.content_type = crate::models::ContentType::Text;
+        item.plain_text = Some(paths_text);
+    }
+
     write_item_to_clipboard(&item, state.storage.attachments_dir())?;
-    if let Ok(Some(updated)) = state.storage.touch_item(&id) {
-        let _ = app.emit("clipboard:updated", updated);
+    if move_to_top {
+        if let Ok(Some(updated)) = state.storage.touch_item(&id) {
+            let _ = app.emit("clipboard:updated", updated);
+        }
     }
 
     let panel_raw = state.panel_hwnd.load(Ordering::SeqCst);
@@ -176,6 +245,14 @@ fn paste_item(
     }
     state.panel_visible.store(false, Ordering::SeqCst);
     let _ = app.emit("panel:hidden", ());
+
+    if !auto_paste {
+        return Ok(PasteResult {
+            pasted: false,
+            copied: true,
+            message: Some("已写入剪贴板（自动粘贴已关闭）".to_string()),
+        });
+    }
 
     let result = hide_restore_and_paste(panel_raw, target_raw);
     Ok(result)
@@ -188,8 +265,15 @@ fn copy_item(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<b
         .get_item(&id)?
         .ok_or_else(|| "记录不存在".to_string())?;
     write_item_to_clipboard(&item, state.storage.attachments_dir())?;
-    if let Ok(Some(updated)) = state.storage.touch_item(&id) {
-        let _ = app.emit("clipboard:updated", updated);
+    let move_to_top = state
+        .settings
+        .lock()
+        .map(|s| s.move_to_top_after_paste)
+        .unwrap_or(true);
+    if move_to_top {
+        if let Ok(Some(updated)) = state.storage.touch_item(&id) {
+            let _ = app.emit("clipboard:updated", updated);
+        }
     }
     hide_panel_internal(&app, false);
     Ok(true)
@@ -234,14 +318,73 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
 }
 
 #[tauri::command]
+fn get_resolved_theme(state: State<'_, AppState>) -> String {
+    let theme = state
+        .settings
+        .lock()
+        .map(|s| s.theme.clone())
+        .unwrap_or_else(|_| "system".to_string());
+    if resolve_dark_mode(&theme) {
+        "dark".to_string()
+    } else {
+        "light".to_string()
+    }
+}
+
+#[tauri::command]
 fn update_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    let prev = state
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+
+    // 1. Rebind global hotkey if changed
+    if prev.hotkey != settings.hotkey {
+        rebind_global_hotkey(&settings.hotkey)?;
+    }
+
+    // 2. Apply Launch at Login in Windows registry if changed
+    if prev.launch_at_login != settings.launch_at_login {
+        set_launch_at_login(settings.launch_at_login)?;
+    }
+
+    // 3. Persist settings to SQLite
     state.storage.save_settings(&settings)?;
     state.paused.store(settings.is_paused, Ordering::SeqCst);
     state.pinned.store(settings.is_pinned, Ordering::SeqCst);
+
+    // 4. Update ignored executables filter
+    if let Ok(mut guard) = state.ignored_exes.write() {
+        *guard = build_ignored_set(&settings.ignored_apps);
+    }
+
+    // 5. Update tray visibility if changed
+    if prev.hide_tray_icon != settings.hide_tray_icon {
+        if let Ok(guard) = state.tray_icon.lock() {
+            if let Some(ref tray) = *guard {
+                let _ = tray.set_visible(!settings.hide_tray_icon);
+            }
+        }
+    }
+
+    // 6. Enforce updated history retention limits immediately if tightened
+    if prev.max_history_count != settings.max_history_count
+        || prev.retention_period != settings.retention_period
+    {
+        if let Ok(removed) = state
+            .storage
+            .apply_retention_policy(settings.max_history_count, &settings.retention_period)
+        {
+            if removed > 0 {
+                let _ = app.emit("clipboard:cleared", removed);
+            }
+        }
+    }
 
     if let Ok(mut guard) = state.settings.lock() {
         *guard = settings.clone();
@@ -257,6 +400,31 @@ fn update_settings(
 
     let _ = app.emit("settings:changed", settings.clone());
     Ok(settings)
+}
+
+#[tauri::command]
+fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, String> {
+    state.storage.get_stats()
+}
+
+#[tauri::command]
+fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
+    open_directory_in_explorer(state.storage.data_dir())
+}
+
+#[tauri::command]
+fn pick_ignored_app(app: AppHandle) -> Option<IgnoredApp> {
+    let owner = app
+        .get_webview_window("settings")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+        .unwrap_or(0);
+    pick_executable_dialog(owner).map(|(name, exe_path)| IgnoredApp { name, exe_path })
+}
+
+#[tauri::command]
+fn open_settings(app: AppHandle) {
+    open_settings_internal(&app);
 }
 
 #[tauri::command]
@@ -277,17 +445,27 @@ pub fn run() {
 
     let storage = Arc::new(Storage::open_default().expect("failed to initialize Clipaste storage"));
     let mut initial_settings = storage.get_settings();
-    // Never keep monitoring silently paused across cold restarts
     if initial_settings.is_paused {
         initial_settings.is_paused = false;
         let _ = storage.save_settings(&initial_settings);
     }
+
+    // Apply initial retention cleanup
+    let _ = storage.apply_retention_policy(
+        initial_settings.max_history_count,
+        &initial_settings.retention_period,
+    );
+
     let paused = Arc::new(AtomicBool::new(false));
     let pinned = Arc::new(AtomicBool::new(initial_settings.is_pinned));
+    let ignored_exes = Arc::new(RwLock::new(build_ignored_set(&initial_settings.ignored_apps)));
+    let initial_hotkey = initial_settings.hotkey.clone();
+    let initial_hide_tray = initial_settings.hide_tray_icon;
 
     let media_storage = Arc::clone(&storage);
     let setup_storage = Arc::clone(&storage);
     let setup_paused = Arc::clone(&paused);
+    let setup_ignored = Arc::clone(&ignored_exes);
 
     tauri::Builder::default()
         .manage(AppState {
@@ -295,6 +473,8 @@ pub fn run() {
             settings: Mutex::new(initial_settings),
             paused,
             pinned,
+            ignored_exes,
+            tray_icon: Mutex::new(None),
             panel_visible: Arc::new(AtomicBool::new(false)),
             last_shown_ms: Arc::new(AtomicI64::new(0)),
             previous_hwnd: Arc::new(AtomicIsize::new(0)),
@@ -330,50 +510,72 @@ pub fn run() {
             delete_item,
             clear_unpinned,
             get_settings,
+            get_resolved_theme,
             update_settings,
+            get_storage_stats,
+            open_data_dir,
+            pick_ignored_app,
+            open_settings,
             hide_panel,
             quit_app,
         ])
-        .on_window_event(|window, event| {
-            if window.label() == "main" {
-                match event {
-                    WindowEvent::Focused(false) => {
-                        let app = window.app_handle();
-                        let state = app.state::<AppState>();
-                        let elapsed = Utc::now().timestamp_millis()
-                            - state.last_shown_ms.load(Ordering::SeqCst);
-                        if elapsed > 300 {
-                            hide_panel_internal(app, false);
-                        }
+        .on_window_event(|window, event| match window.label() {
+            "main" => match event {
+                WindowEvent::Focused(false) => {
+                    let app = window.app_handle();
+                    let state = app.state::<AppState>();
+                    let elapsed =
+                        Utc::now().timestamp_millis() - state.last_shown_ms.load(Ordering::SeqCst);
+                    if elapsed > 300 {
+                        hide_panel_internal(app, false);
                     }
-                    WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        hide_panel_internal(window.app_handle(), true);
-                    }
-                    _ => {}
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    hide_panel_internal(window.app_handle(), true);
+                }
+                _ => {}
+            },
+            "settings" => {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
             }
+            _ => {}
         })
         .setup(move |app| {
             let app_handle = app.handle().clone();
 
             // Capture current clipboard item on startup if available
             if let Ok(Some(initial_item)) = read_current_clipboard(setup_storage.icons_dir()) {
-                let _ = setup_storage.upsert_item(initial_item);
+                let state = app.state::<AppState>();
+                let (max_count, retention) = state
+                    .settings
+                    .lock()
+                    .map(|s| (s.max_history_count, s.retention_period.clone()))
+                    .unwrap_or((500, "1m".to_string()));
+                let _ = setup_storage.upsert_item_with_policy(initial_item, max_count, &retention);
             }
 
             // Build system tray
-            let show_item = MenuItem::with_id(app, "toggle", "显示 / 隐藏面板 (Ctrl+Shift+V)", true, None::<&str>)?;
-            let pause_item = MenuItem::with_id(app, "pause", "暂停剪贴板监听", true, None::<&str>)?;
+            let show_item =
+                MenuItem::with_id(app, "toggle", "显示 / 隐藏面板", true, None::<&str>)?;
+            let settings_item =
+                MenuItem::with_id(app, "settings", "设置…", true, None::<&str>)?;
+            let pause_item =
+                MenuItem::with_id(app, "pause", "暂停剪贴板监听", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Clipaste", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
+            let tray_menu =
+                Menu::with_items(app, &[&show_item, &settings_item, &pause_item, &quit_item])?;
 
             let pause_item_handle = pause_item.clone();
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .tooltip("Clipaste Windows (Ctrl+Shift+V)")
+                .tooltip("Clipaste Windows")
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "toggle" => toggle_panel_internal(app, None),
+                    "settings" => open_settings_internal(app),
                     "pause" => {
                         let state = app.state::<AppState>();
                         let mut s = state.settings.lock().map(|g| g.clone()).unwrap_or_default();
@@ -407,17 +609,33 @@ pub fn run() {
             if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
-            let _tray = tray_builder.build(app)?;
+            let tray = tray_builder.build(app)?;
+            if initial_hide_tray {
+                let _ = tray.set_visible(false);
+            }
+            if let Ok(mut guard) = app.state::<AppState>().tray_icon.lock() {
+                *guard = Some(tray);
+            }
 
             // Start dedicated Win32 clipboard + global hotkey listener
             let listener_storage = Arc::clone(&setup_storage);
             let listener_app = app_handle.clone();
             start_clipboard_and_hotkey_thread(
                 setup_paused,
+                setup_ignored,
+                initial_hotkey,
                 setup_storage.icons_dir().to_path_buf(),
                 move |event| match event {
                     MonitorEvent::NewItem(new_item) => {
-                        if let Ok(saved) = listener_storage.upsert_item(new_item) {
+                        let state = listener_app.state::<AppState>();
+                        let (max_count, retention) = state
+                            .settings
+                            .lock()
+                            .map(|s| (s.max_history_count, s.retention_period.clone()))
+                            .unwrap_or((500, "1m".to_string()));
+                        if let Ok(saved) =
+                            listener_storage.upsert_item_with_policy(new_item, max_count, &retention)
+                        {
                             let _ = listener_app.emit("clipboard:new", saved);
                         }
                     }
@@ -431,8 +649,6 @@ pub fn run() {
             )?;
 
             spawn_activate_watcher(app_handle.clone());
-
-            // Position and present the bottom panel on launch so user immediately gets feedback
             show_panel_internal(&app_handle, None);
 
             Ok(())

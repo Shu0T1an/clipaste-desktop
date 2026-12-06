@@ -13,6 +13,7 @@ import {
   Play,
   Power,
   Search,
+  Settings,
   Star,
   Sun,
   Trash2,
@@ -30,6 +31,7 @@ interface HeaderBarProps {
   searchInputRef: React.RefObject<HTMLInputElement | null>;
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onOpenSettings: () => void;
   onClearUnpinned: () => void;
   onQuit: () => void;
 }
@@ -39,14 +41,15 @@ const FILTER_TABS: ReadonlyArray<{
   label: string;
   icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
   dividerBefore?: boolean;
+  smart?: boolean;
 }> = [
   { id: "all", label: "全部", icon: Inbox },
   { id: "favorites", label: "收藏", icon: Star },
-  { id: "text", label: "文本", icon: FileText, dividerBefore: true },
-  { id: "link", label: "链接", icon: Link2 },
-  { id: "image", label: "图片", icon: ImageIcon },
-  { id: "code", label: "代码", icon: Code2 },
-  { id: "file", label: "文件", icon: Folder },
+  { id: "text", label: "文本", icon: FileText, dividerBefore: true, smart: true },
+  { id: "link", label: "链接", icon: Link2, smart: true },
+  { id: "image", label: "图片", icon: ImageIcon, smart: true },
+  { id: "code", label: "代码", icon: Code2, smart: true },
+  { id: "file", label: "文件", icon: Folder, smart: true },
 ];
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
@@ -59,6 +62,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   searchInputRef,
   settings,
   onUpdateSettings,
+  onOpenSettings,
   onClearUnpinned,
   onQuit,
 }) => {
@@ -88,6 +92,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   }, [menuOpen]);
 
   const isExpanded = searchExpanded || searchQuery.trim().length > 0;
+  const visibleTabs = FILTER_TABS.filter((t) => !t.smart || settings.showSmartFilters);
 
   return (
     <header className="panel-header">
@@ -104,7 +109,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
       <div className="header-center">
         <nav className="tab-strip" aria-label="剪贴板筛选">
-          {FILTER_TABS.map((tab) => {
+          {visibleTabs.map((tab) => {
             const Icon = tab.icon;
             const active = activeFilter === tab.id;
             return (
@@ -180,6 +185,18 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               </div>
 
               <div className="popover-divider" />
+
+              <button
+                type="button"
+                className="popover-action"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenSettings();
+                }}
+              >
+                <Settings size={14} />
+                <span>偏好设置… (Ctrl+,)</span>
+              </button>
 
               <button
                 type="button"
@@ -261,6 +278,15 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             </button>
           )}
         </div>
+
+        <button
+          type="button"
+          className="icon-btn"
+          title="打开设置 (Ctrl+,)"
+          onClick={onOpenSettings}
+        >
+          <Settings size={14} strokeWidth={1.85} />
+        </button>
       </div>
 
       <div className="header-right">

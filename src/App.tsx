@@ -4,9 +4,11 @@ import {
   clearUnpinned,
   copyItem,
   deleteItem,
+  getResolvedTheme,
   getSettings,
   hidePanel,
   listItems,
+  openSettingsWindow,
   pasteItem,
   quitApp,
   subscribeEvents,
@@ -15,16 +17,48 @@ import {
 } from "./api/tauri";
 import { ClipboardCard } from "./components/ClipboardCard";
 import { HeaderBar } from "./components/HeaderBar";
-import type { AppSettings, ClipboardItem, FilterScope } from "./types";
+import { DEFAULT_SETTINGS, type AppSettings, type ClipboardItem, type FilterScope } from "./types";
 
-const DEFAULT_SETTINGS: AppSettings = {
-  theme: "light",
-  accentColor: "#4D80E8",
-  isPinned: false,
-  isPaused: false,
-  hotkey: "Ctrl+Shift+V",
-  quickPasteModifier: "Alt",
-};
+function playCopyTick() {
+  try {
+    const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = new Ctx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(680, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(920, ctx.currentTime + 0.045);
+    gain.gain.setValueAtTime(0.055, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.055);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.06);
+    setTimeout(() => ctx.close().catch(() => {}), 150);
+  } catch {
+    // Audio playback may be blocked or unavailable
+  }
+}
+
+function matchesShortcut(e: KeyboardEvent, shortcut: string): boolean {
+  const parts = shortcut.split("+").map((s) => s.trim().toLowerCase());
+  const needsCtrl = parts.includes("ctrl") || parts.includes("control");
+  const needsShift = parts.includes("shift");
+  const needsAlt = parts.includes("alt");
+  const keyToken = parts.find((p) => !["ctrl", "control", "shift", "alt"].includes(p));
+  if (!keyToken) return false;
+  if (e.ctrlKey !== needsCtrl || e.shiftKey !== needsShift || e.altKey !== needsAlt) return false;
+
+  const pressed = e.key.toLowerCase() === " " ? "space" : e.key.toLowerCase();
+  return pressed === keyToken || (keyToken === "del" && pressed === "delete");
+}
+
+function isModifierHeld(e: KeyboardEvent, mod: AppSettings["plainTextModifier"]): boolean {
+  if (mod === "Shift") return e.shiftKey;
+  if (mod === "Ctrl") return e.ctrlKey;
+  return e.altKey;
+}
 
 export const App: React.FC = () => {
   const [items, setItems] = useState<ClipboardItem[]>([]);
@@ -38,6 +72,8 @@ export const App: React.FC = () => {
   const trackRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -47,10 +83,20 @@ export const App: React.FC = () => {
     noticeTimerRef.current = window.setTimeout(() => setNotice(null), 2400);
   }, []);
 
-  // Apply theme & accent CSS tokens to root document
+  // Apply resolved theme & accent CSS tokens to root document
   useEffect(() => {
-    document.documentElement.dataset.theme = settings.theme;
     document.documentElement.style.setProperty("--accent", settings.accentColor);
+    if (settings.theme === "system") {
+      getResolvedTheme()
+        .then((t) => {
+          document.documentElement.dataset.theme = t;
+        })
+        .catch(() => {
+          document.documentElement.dataset.theme = "light";
+        });
+    } else {
+      document.documentElement.dataset.theme = settings.theme;
+    }
   }, [settings.theme, settings.accentColor]);
 
   const reloadItems = useCallback(
@@ -86,7 +132,11 @@ export const App: React.FC = () => {
 
     subscribeEvents({
       onNewItem: () => {
-        if (active) reloadItems(activeFilter, searchQuery, true);
+        if (!active) return;
+        if (settingsRef.current.copySound) {
+          playCopyTick();
+        }
+        reloadItems(activeFilter, searchQuery, true);
       },
       onUpdatedItem: () => {
         if (active) reloadItems();
@@ -102,7 +152,14 @@ export const App: React.FC = () => {
       },
       onPanelShown: () => {
         if (!active) return;
-        reloadItems(activeFilter, searchQuery, true);
+        const s = settingsRef.current;
+        if (s.clearSearchOnOpen) {
+          setSearchQuery("");
+          setSearchExpanded(false);
+          reloadItems(activeFilter, "", s.autoFocusFirstOnOpen);
+        } else {
+          reloadItems(activeFilter, searchQuery, s.autoFocusFirstOnOpen);
+        }
         if (trackRef.current) {
           trackRef.current.scrollTo({ left: 0, behavior: "auto" });
         }
@@ -119,7 +176,7 @@ export const App: React.FC = () => {
       active = false;
       unlisteners.forEach((f) => f());
     };
-  }, [reloadItems]);
+  }, [activeFilter, searchQuery, reloadItems]);
 
   const handleUpdateSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
@@ -128,16 +185,16 @@ export const App: React.FC = () => {
       try {
         await updateSettings(next);
       } catch (err) {
-        console.error("updateSettings failed:", err);
+        showNotice(`更新设置失败：${String(err)}`);
       }
     },
-    [settings]
+    [settings, showNotice]
   );
 
   const handlePaste = useCallback(
-    async (id: string) => {
+    async (id: string, plainText = false) => {
       try {
-        const res = await pasteItem(id);
+        const res = await pasteItem(id, plainText);
         if (res.message) {
           showNotice(res.message);
         }
@@ -202,10 +259,17 @@ export const App: React.FC = () => {
     cardEl?.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
   }, [selectedId]);
 
-  // Global panel keyboard navigation & quick-paste shortcuts
+  // Global panel keyboard navigation & shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const isSearchFocused = document.activeElement === searchInputRef.current;
+
+      // Ctrl+, -> open Settings window
+      if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+        e.preventDefault();
+        openSettingsWindow();
+        return;
+      }
 
       // Ctrl+F -> focus search
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
@@ -215,16 +279,26 @@ export const App: React.FC = () => {
         return;
       }
 
+      // Custom panel shortcuts: Toggle favorite & Clear history
+      if (selectedId && matchesShortcut(e, settings.shortcutToggleFavorite)) {
+        e.preventDefault();
+        handleToggleFavorite(selectedId);
+        return;
+      }
+      if (matchesShortcut(e, settings.shortcutClearHistory)) {
+        e.preventDefault();
+        handleClearUnpinned();
+        return;
+      }
+
       // Alt+1..9 (or Ctrl+1..9) -> quick paste visible item #1..#9
       const wantsAlt = settings.quickPasteModifier === "Alt";
-      const modifierMatched = wantsAlt
-        ? e.altKey && !e.ctrlKey && !e.metaKey
-        : e.ctrlKey && !e.altKey && !e.metaKey;
+      const modifierMatched = wantsAlt ? e.altKey && !e.ctrlKey : e.ctrlKey && !e.altKey;
       if (modifierMatched && e.key >= "1" && e.key <= "9") {
         const idx = Number(e.key) - 1;
         if (items[idx]) {
           e.preventDefault();
-          handlePaste(items[idx].id);
+          handlePaste(items[idx].id, isModifierHeld(e, settings.plainTextModifier));
         }
         return;
       }
@@ -264,7 +338,7 @@ export const App: React.FC = () => {
       if (e.key === "Enter") {
         if (selectedId) {
           e.preventDefault();
-          handlePaste(selectedId);
+          handlePaste(selectedId, isModifierHeld(e, settings.plainTextModifier));
         }
         return;
       }
@@ -278,6 +352,7 @@ export const App: React.FC = () => {
       }
 
       if (e.key === "Delete" && !isSearchFocused) {
+        if (settings.requireCtrlToDelete && !e.ctrlKey) return;
         if (selectedId) {
           e.preventDefault();
           handleDelete(selectedId);
@@ -306,9 +381,11 @@ export const App: React.FC = () => {
     items,
     selectedId,
     searchQuery,
-    settings.quickPasteModifier,
+    settings,
     handlePaste,
     handleCopyOnly,
+    handleToggleFavorite,
+    handleClearUnpinned,
     handleDelete,
   ]);
 
@@ -333,6 +410,7 @@ export const App: React.FC = () => {
         searchInputRef={searchInputRef}
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
+        onOpenSettings={() => openSettingsWindow()}
         onClearUnpinned={handleClearUnpinned}
         onQuit={() => quitApp()}
       />
@@ -375,6 +453,7 @@ export const App: React.FC = () => {
               selected={item.id === selectedId}
               searchQuery={searchQuery}
               quickPasteModifier={settings.quickPasteModifier}
+              singleClickPaste={settings.singleClickPaste}
               onSelect={setSelectedId}
               onPaste={handlePaste}
               onCopyOnly={handleCopyOnly}
