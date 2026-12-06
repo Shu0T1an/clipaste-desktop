@@ -1,0 +1,689 @@
+use std::fs;
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use image::ImageFormat;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
+    RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
+};
+
+use crate::classifier::{classify_text, compute_hash, make_text_preview};
+use crate::models::{ClipboardItem, ContentType, NewClipboardItem};
+use crate::platform::app_icon::extract_source_app_info;
+
+const HOTKEY_TOGGLE_ID: i32 = 1;
+
+static LAST_SELF_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
+static LAST_PROCESSED_SEQ: AtomicU32 = AtomicU32::new(0);
+
+static FMT_PNG: OnceLock<u32> = OnceLock::new();
+static FMT_SELF_WRITE: OnceLock<u32> = OnceLock::new();
+static FMT_EXCLUDE_MONITOR: OnceLock<u32> = OnceLock::new();
+static FMT_CAN_INCLUDE_HISTORY: OnceLock<u32> = OnceLock::new();
+
+fn fmt_png() -> u32 {
+    *FMT_PNG.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("PNG")) })
+}
+
+fn fmt_self_write() -> u32 {
+    *FMT_SELF_WRITE
+        .get_or_init(|| unsafe { RegisterClipboardFormatW(w!("ClipasteWindowsSelfWrite")) })
+}
+
+fn fmt_exclude_monitor() -> u32 {
+    *FMT_EXCLUDE_MONITOR.get_or_init(|| unsafe {
+        RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"))
+    })
+}
+
+fn fmt_can_include_history() -> u32 {
+    *FMT_CAN_INCLUDE_HISTORY
+        .get_or_init(|| unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) })
+}
+
+pub enum MonitorEvent {
+    NewItem(NewClipboardItem),
+    HotkeyPressed { foreground_hwnd: isize },
+}
+
+struct ListenerContext {
+    paused: Arc<AtomicBool>,
+    icons_dir: std::path::PathBuf,
+    callback: Box<dyn Fn(MonitorEvent) + Send + Sync>,
+}
+
+static LISTENER_CTX: OnceLock<ListenerContext> = OnceLock::new();
+
+/// Start the dedicated Win32 message-only window thread that listens to:
+/// 1. `WM_CLIPBOARDUPDATE` (event-driven system clipboard monitoring)
+/// 2. `WM_HOTKEY` (`Ctrl+Shift+V` global toggle shortcut)
+pub fn start_clipboard_and_hotkey_thread(
+    paused: Arc<AtomicBool>,
+    icons_dir: std::path::PathBuf,
+    on_event: impl Fn(MonitorEvent) + Send + Sync + 'static,
+) -> Result<(), String> {
+    let _ = LISTENER_CTX.set(ListenerContext {
+        paused,
+        icons_dir,
+        callback: Box::new(on_event),
+    });
+
+    // Initialize sequence baseline so we don't duplicate pre-existing noise on boot unless desired
+    LAST_PROCESSED_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+
+    thread::Builder::new()
+        .name("clipaste-win32-monitor".to_string())
+        .spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hinstance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+            let class_name = w!("ClipasteWindowsMessageWindow");
+
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(message_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+
+            let hwnd = match CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_name,
+                w!("ClipasteMessageSink"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                hinstance,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(_) => return,
+            };
+
+            let _ = AddClipboardFormatListener(hwnd);
+
+            // Register global hotkey: Ctrl+Shift+V (never touches Win+V)
+            let _ = RegisterHotKey(
+                hwnd,
+                HOTKEY_TOGGLE_ID,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                b'V' as u32,
+            );
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+            let _ = RemoveClipboardFormatListener(hwnd);
+            CoUninitialize();
+        })
+        .map_err(|e| format!("spawn clipboard thread: {e}"))?;
+
+    Ok(())
+}
+
+unsafe extern "system" fn message_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CLIPBOARDUPDATE => {
+            handle_clipboard_update();
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
+                let fg = GetForegroundWindow().0 as isize;
+                if let Some(ctx) = LISTENER_CTX.get() {
+                    (ctx.callback)(MonitorEvent::HotkeyPressed {
+                        foreground_hwnd: fg,
+                    });
+                }
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn handle_clipboard_update() {
+    let Some(ctx) = LISTENER_CTX.get() else {
+        return;
+    };
+    if ctx.paused.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq == 0 {
+        return;
+    }
+    if seq == LAST_SELF_WRITE_SEQ.load(Ordering::SeqCst) {
+        LAST_PROCESSED_SEQ.store(seq, Ordering::SeqCst);
+        return;
+    }
+    if seq == LAST_PROCESSED_SEQ.load(Ordering::SeqCst) {
+        return;
+    }
+    LAST_PROCESSED_SEQ.store(seq, Ordering::SeqCst);
+
+    // Retry briefly if source application still holds the clipboard lock
+    for attempt in 0..6 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(18));
+        }
+        match read_current_clipboard(&ctx.icons_dir) {
+            Ok(Some(item)) => {
+                (ctx.callback)(MonitorEvent::NewItem(item));
+                return;
+            }
+            Ok(None) => return,
+            Err(_) => continue,
+        }
+    }
+}
+
+/// Capture whatever is currently on the Windows clipboard (used on startup if DB is empty or on update).
+pub fn read_current_clipboard(icons_dir: &Path) -> Result<Option<NewClipboardItem>, String> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return Err("OpenClipboard busy".to_string());
+        }
+
+        let result = read_clipboard_locked(icons_dir);
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+unsafe fn read_clipboard_locked(icons_dir: &Path) -> Result<Option<NewClipboardItem>, String> {
+    // 1. Self-write guard
+    if IsClipboardFormatAvailable(fmt_self_write()).is_ok() {
+        return Ok(None);
+    }
+
+    // 2. Respect Windows privacy / password-manager exclusion markers
+    if IsClipboardFormatAvailable(fmt_exclude_monitor()).is_ok() {
+        return Ok(None);
+    }
+    if IsClipboardFormatAvailable(fmt_can_include_history()).is_ok() {
+        if let Some(bytes) = read_format_bytes(fmt_can_include_history()) {
+            if bytes.len() >= 4 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    // Determine source app (clipboard owner preferred, fallback foreground window)
+    let owner = GetClipboardOwner().unwrap_or_default();
+    let source_hwnd = if !owner.0.is_null() {
+        owner
+    } else {
+        GetForegroundWindow()
+    };
+    let source_info = extract_source_app_info(source_hwnd, icons_dir);
+
+    // 3. Priority A: File list (CF_HDROP)
+    if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+        if let Some(paths) = read_hdrop_paths() {
+            if !paths.is_empty() {
+                let joined = paths.join("\n");
+                let hash = compute_hash("file", joined.as_bytes());
+                let preview = if paths.len() == 1 {
+                    paths[0].clone()
+                } else {
+                    format!("{} 等 {} 个文件", paths[0], paths.len())
+                };
+                return Ok(Some(NewClipboardItem {
+                    content_hash: hash,
+                    content_type: ContentType::File,
+                    plain_text: Some(joined),
+                    text_preview: preview,
+                    image_png_bytes: None,
+                    image_width: None,
+                    image_height: None,
+                    file_paths: paths,
+                    source_app_name: source_info.app_name,
+                    source_exe_path: source_info.exe_path,
+                    source_icon_file: source_info.icon_file,
+                    dominant_color_hex: source_info.dominant_color_hex,
+                }));
+            }
+        }
+    }
+
+    // 4. Priority B: Image (PNG preferred for alpha preservation, then CF_DIBV5 / CF_DIB)
+    if let Some((png_bytes, width, height)) = read_clipboard_image() {
+        let hash = compute_hash("image", &png_bytes);
+        return Ok(Some(NewClipboardItem {
+            content_hash: hash,
+            content_type: ContentType::Image,
+            plain_text: None,
+            text_preview: format!("图片 {}×{}", width, height),
+            image_png_bytes: Some(png_bytes),
+            image_width: Some(width),
+            image_height: Some(height),
+            file_paths: vec![],
+            source_app_name: source_info.app_name,
+            source_exe_path: source_info.exe_path,
+            source_icon_file: source_info.icon_file,
+            dominant_color_hex: source_info.dominant_color_hex,
+        }));
+    }
+
+    // 5. Priority C: Unicode text (CF_UNICODETEXT)
+    if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+        if let Some(text) = read_unicode_text() {
+            if !text.trim().is_empty() {
+                let content_type = classify_text(&text);
+                let hash = compute_hash("text", text.as_bytes());
+                let preview = make_text_preview(&text);
+                return Ok(Some(NewClipboardItem {
+                    content_hash: hash,
+                    content_type,
+                    plain_text: Some(text),
+                    text_preview: preview,
+                    image_png_bytes: None,
+                    image_width: None,
+                    image_height: None,
+                    file_paths: vec![],
+                    source_app_name: source_info.app_name,
+                    source_exe_path: source_info.exe_path,
+                    source_icon_file: source_info.icon_file,
+                    dominant_color_hex: source_info.dominant_color_hex,
+                }));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+unsafe fn read_format_bytes(format: u32) -> Option<Vec<u8>> {
+    let handle = GetClipboardData(format).ok()?;
+    let hglobal = HGLOBAL(handle.0);
+    let size = GlobalSize(hglobal);
+    if size == 0 {
+        return None;
+    }
+    let ptr = GlobalLock(hglobal);
+    if ptr.is_null() {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(ptr as *const u8, size);
+    let out = slice.to_vec();
+    let _ = GlobalUnlock(hglobal);
+    Some(out)
+}
+
+unsafe fn read_unicode_text() -> Option<String> {
+    let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+    let hglobal = HGLOBAL(handle.0);
+    let byte_size = GlobalSize(hglobal);
+    if byte_size < 2 {
+        return None;
+    }
+    let ptr = GlobalLock(hglobal);
+    if ptr.is_null() {
+        return None;
+    }
+    let wide_slice = std::slice::from_raw_parts(ptr as *const u16, byte_size / 2);
+    let len = wide_slice.iter().position(|&c| c == 0).unwrap_or(wide_slice.len());
+    let text = String::from_utf16_lossy(&wide_slice[..len]);
+    let _ = GlobalUnlock(hglobal);
+    Some(text)
+}
+
+unsafe fn read_hdrop_paths() -> Option<Vec<String>> {
+    let handle = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+    let hdrop = HDROP(handle.0);
+    let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+    if count == 0 {
+        return None;
+    }
+    let mut paths = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let len = DragQueryFileW(hdrop, i, None);
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        DragQueryFileW(hdrop, i, Some(&mut buf));
+        paths.push(String::from_utf16_lossy(&buf[..len as usize]));
+    }
+    Some(paths)
+}
+
+unsafe fn read_clipboard_image() -> Option<(Vec<u8>, u32, u32)> {
+    // 1. Registered "PNG" format
+    let png_fmt = fmt_png();
+    if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok() {
+        if let Some(bytes) = read_format_bytes(png_fmt) {
+            if let Ok(img) = image::load_from_memory_with_format(&bytes, ImageFormat::Png) {
+                return Some((bytes, img.width(), img.height()));
+            }
+        }
+    }
+
+    // 2. CF_DIBV5 or CF_DIB -> wrap with BITMAPFILEHEADER and decode via `image`
+    for fmt in [CF_DIBV5.0 as u32, CF_DIB.0 as u32] {
+        if IsClipboardFormatAvailable(fmt).is_ok() {
+            if let Some(dib) = read_format_bytes(fmt) {
+                if let Some((png, w, h)) = dib_to_png(&dib) {
+                    return Some((png, w, h));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
+
+    let extra_masks = if header_size == 40 && compression == 3 {
+        12u32
+    } else {
+        0u32
+    };
+    let palette_entries = if clr_used > 0 {
+        clr_used
+    } else if bit_count <= 8 {
+        1u32 << bit_count
+    } else {
+        0u32
+    };
+
+    let pixel_offset = 14u32
+        .checked_add(header_size)?
+        .checked_add(extra_masks)?
+        .checked_add(palette_entries.checked_mul(4)?)?;
+    let total_size = 14u32.checked_add(dib.len() as u32)?;
+
+    let mut bmp = Vec::with_capacity(total_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&total_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(dib);
+
+    let img = image::load_from_memory_with_format(&bmp, ImageFormat::Bmp).ok()?;
+    let w = img.width();
+    let h = img.height();
+    let mut png_cursor = Cursor::new(Vec::new());
+    img.write_to(&mut png_cursor, ImageFormat::Png).ok()?;
+    Some((png_cursor.into_inner(), w, h))
+}
+
+unsafe fn alloc_and_set_clipboard_data(format: u32, bytes: &[u8]) -> Result<(), String> {
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+        .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+    let ptr = GlobalLock(hmem);
+    if ptr.is_null() {
+        return Err("GlobalLock returned null".to_string());
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+    let _ = GlobalUnlock(hmem);
+    SetClipboardData(format, windows::Win32::Foundation::HANDLE(hmem.0))
+        .map_err(|e| format!("SetClipboardData failed: {e}"))?;
+    Ok(())
+}
+
+/// Write a `ClipboardItem` back to the Windows clipboard with self-write loop protection.
+pub fn write_item_to_clipboard(item: &ClipboardItem, attachments_dir: &Path) -> Result<(), String> {
+    // Prepare payload bytes outside clipboard lock
+    enum Payload {
+        Text(Vec<u8>),
+        Image { png: Vec<u8>, dib: Option<Vec<u8>> },
+        Files(Vec<u8>),
+    }
+
+    let payload = match item.content_type {
+        ContentType::Image => {
+            let file_name = item
+                .image_file
+                .as_deref()
+                .ok_or_else(|| "image item missing attachment file".to_string())?;
+            let png = fs::read(attachments_dir.join(file_name))
+                .map_err(|e| format!("read image attachment: {e}"))?;
+            let dib = image::load_from_memory_with_format(&png, ImageFormat::Png)
+                .ok()
+                .and_then(|img| {
+                    let mut bmp = Cursor::new(Vec::new());
+                    img.write_to(&mut bmp, ImageFormat::Bmp).ok()?;
+                    let data = bmp.into_inner();
+                    if data.len() > 14 {
+                        Some(data[14..].to_vec())
+                    } else {
+                        None
+                    }
+                });
+            Payload::Image { png, dib }
+        }
+        ContentType::File if !item.file_paths.is_empty() => {
+            // DROPFILES header (20 bytes) + UTF-16LE paths + double NUL
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+            buf.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+            buf.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+            buf.extend_from_slice(&0i32.to_le_bytes()); // fNC
+            buf.extend_from_slice(&1i32.to_le_bytes()); // fWide = TRUE
+            for p in &item.file_paths {
+                for u in p.encode_utf16() {
+                    buf.extend_from_slice(&u.to_le_bytes());
+                }
+                buf.extend_from_slice(&0u16.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u16.to_le_bytes()); // final double NUL
+            Payload::Files(buf)
+        }
+        _ => {
+            let text = item
+                .plain_text
+                .as_deref()
+                .unwrap_or(item.text_preview.as_str());
+            let mut bytes = Vec::with_capacity((text.len() + 1) * 2);
+            for u in text.encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            Payload::Text(bytes)
+        }
+    };
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..8 {
+            if OpenClipboard(HWND::default()).is_ok() {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        if !opened {
+            return Err("无法打开系统剪贴板（被其他程序占用）".to_string());
+        }
+
+        let write_res = (|| -> Result<(), String> {
+            EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
+
+            // Self-write marker format
+            let self_fmt = fmt_self_write();
+            if self_fmt != 0 {
+                let _ = alloc_and_set_clipboard_data(self_fmt, &[1u8]);
+            }
+
+            match &payload {
+                Payload::Text(utf16_bytes) => {
+                    alloc_and_set_clipboard_data(CF_UNICODETEXT.0 as u32, utf16_bytes)?;
+                }
+                Payload::Image { png, dib } => {
+                    let png_fmt = fmt_png();
+                    if png_fmt != 0 {
+                        alloc_and_set_clipboard_data(png_fmt, png)?;
+                    }
+                    if let Some(dib_bytes) = dib {
+                        let _ = alloc_and_set_clipboard_data(CF_DIB.0 as u32, dib_bytes);
+                    }
+                }
+                Payload::Files(drop_bytes) => {
+                    alloc_and_set_clipboard_data(CF_HDROP.0 as u32, drop_bytes)?;
+                }
+            }
+            Ok(())
+        })();
+
+        let _ = CloseClipboard();
+
+        if write_res.is_ok() {
+            let seq = GetClipboardSequenceNumber();
+            LAST_SELF_WRITE_SEQ.store(seq, Ordering::SeqCst);
+            LAST_PROCESSED_SEQ.store(seq, Ordering::SeqCst);
+        }
+
+        write_res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_text_and_image_roundtrip_sets_self_write_guard() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("clipaste_cb_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Write text item -> verify CF_UNICODETEXT + self-write marker
+        let text_item = ClipboardItem {
+            id: "t1".into(),
+            content_hash: "h1".into(),
+            content_type: ContentType::Text,
+            plain_text: Some("Clipaste Windows Roundtrip 中文测试".into()),
+            text_preview: "Clipaste Windows Roundtrip 中文测试".into(),
+            image_file: None,
+            image_width: None,
+            image_height: None,
+            image_byte_count: None,
+            file_paths: vec![],
+            source_app_name: None,
+            source_exe_path: None,
+            source_icon_file: None,
+            dominant_color_hex: None,
+            is_favorite: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        write_item_to_clipboard(&text_item, &temp_dir).unwrap();
+
+        // read_current_clipboard MUST return Ok(None) because of self-write guard!
+        assert!(read_current_clipboard(&temp_dir).unwrap().is_none());
+
+        // Verify actual CF_UNICODETEXT content on Windows clipboard (retry briefly if OS history service is reading)
+        unsafe {
+            let mut opened = false;
+            for _ in 0..10 {
+                if OpenClipboard(HWND::default()).is_ok() {
+                    opened = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(opened, "OpenClipboard should succeed after brief retry");
+            let read_back = read_unicode_text();
+            let _ = CloseClipboard();
+            assert_eq!(
+                read_back.as_deref(),
+                Some("Clipaste Windows Roundtrip 中文测试")
+            );
+        }
+
+        // 2. Write real PNG image item -> verify both PNG and CF_DIB formats exist on clipboard
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([77, 128, 232, 255]));
+        let img_path = temp_dir.join("sample.png");
+        img.save(&img_path).unwrap();
+
+        let img_item = ClipboardItem {
+            id: "i1".into(),
+            content_hash: "h2".into(),
+            content_type: ContentType::Image,
+            plain_text: None,
+            text_preview: "图片 16×16".into(),
+            image_file: Some("sample.png".into()),
+            image_width: Some(16),
+            image_height: Some(16),
+            image_byte_count: None,
+            file_paths: vec![],
+            source_app_name: None,
+            source_exe_path: None,
+            source_icon_file: None,
+            dominant_color_hex: None,
+            is_favorite: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        write_item_to_clipboard(&img_item, &temp_dir).unwrap();
+        assert!(read_current_clipboard(&temp_dir).unwrap().is_none());
+
+        unsafe {
+            let mut opened = false;
+            for _ in 0..10 {
+                if OpenClipboard(HWND::default()).is_ok() {
+                    opened = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(opened, "OpenClipboard should succeed for image check");
+            let has_png = IsClipboardFormatAvailable(fmt_png()).is_ok();
+            let has_dib = IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok();
+            let _ = CloseClipboard();
+            assert!(has_png, "PNG format should be present on clipboard");
+            assert!(has_dib, "CF_DIB format should be present on clipboard");
+        }
+
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+}
+
