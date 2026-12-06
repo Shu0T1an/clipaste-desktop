@@ -197,28 +197,63 @@ fn handle_clipboard_update() {
     if seq == LAST_PROCESSED_SEQ.load(Ordering::SeqCst) {
         return;
     }
-    LAST_PROCESSED_SEQ.store(seq, Ordering::SeqCst);
 
     // Retry briefly if source application still holds the clipboard lock
-    for attempt in 0..6 {
+    for attempt in 0..10 {
         if attempt > 0 {
-            thread::sleep(Duration::from_millis(18));
+            thread::sleep(Duration::from_millis(25));
         }
         match read_current_clipboard(&ctx.icons_dir) {
             Ok(Some(item)) => {
+                LAST_PROCESSED_SEQ.store(seq, Ordering::SeqCst);
                 (ctx.callback)(MonitorEvent::NewItem(item));
                 return;
             }
-            Ok(None) => return,
+            Ok(None) => {
+                LAST_PROCESSED_SEQ.store(seq, Ordering::SeqCst);
+                return;
+            }
             Err(_) => continue,
         }
     }
 }
 
-/// Capture whatever is currently on the Windows clipboard (used on startup if DB is empty or on update).
+/// Catch-up check when panel is summoned: if clipboard sequence changed and was missed, capture now.
+pub fn capture_if_changed(icons_dir: &Path) -> Option<NewClipboardItem> {
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq == 0
+        || seq == LAST_SELF_WRITE_SEQ.load(Ordering::SeqCst)
+        || seq == LAST_PROCESSED_SEQ.load(Ordering::SeqCst)
+    {
+        return None;
+    }
+    match read_current_clipboard(icons_dir) {
+        Ok(Some(item)) => {
+            LAST_PROCESSED_SEQ.store(seq, Ordering::SeqCst);
+            Some(item)
+        }
+        Ok(None) => {
+            LAST_PROCESSED_SEQ.store(seq, Ordering::SeqCst);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Capture whatever is currently on the Windows clipboard (used on startup, catch-up, or update).
 pub fn read_current_clipboard(icons_dir: &Path) -> Result<Option<NewClipboardItem>, String> {
     unsafe {
-        if OpenClipboard(HWND::default()).is_err() {
+        let mut opened = false;
+        for attempt in 0..8 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(15));
+            }
+            if OpenClipboard(HWND::default()).is_ok() {
+                opened = true;
+                break;
+            }
+        }
+        if !opened {
             return Err("OpenClipboard busy".to_string());
         }
 

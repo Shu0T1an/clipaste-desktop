@@ -54,12 +54,12 @@ export const App: React.FC = () => {
   }, [settings.theme, settings.accentColor]);
 
   const reloadItems = useCallback(
-    async (filter = activeFilter, search = searchQuery) => {
+    async (filter = activeFilter, search = searchQuery, selectFirst = false) => {
       try {
         const rows = await listItems({ filter, search });
         setItems(rows);
         setSelectedId((prev) => {
-          if (prev && rows.some((r) => r.id === prev)) return prev;
+          if (!selectFirst && prev && rows.some((r) => r.id === prev)) return prev;
           return rows[0]?.id ?? null;
         });
       } catch (err) {
@@ -86,7 +86,7 @@ export const App: React.FC = () => {
 
     subscribeEvents({
       onNewItem: () => {
-        if (active) reloadItems();
+        if (active) reloadItems(activeFilter, searchQuery, true);
       },
       onUpdatedItem: () => {
         if (active) reloadItems();
@@ -102,7 +102,7 @@ export const App: React.FC = () => {
       },
       onPanelShown: () => {
         if (!active) return;
-        reloadItems();
+        reloadItems(activeFilter, searchQuery, true);
         if (trackRef.current) {
           trackRef.current.scrollTo({ left: 0, behavior: "auto" });
         }
@@ -336,6 +336,16 @@ export const App: React.FC = () => {
         onClearUnpinned={handleClearUnpinned}
         onQuit={() => quitApp()}
       />
+
+      {settings.isPaused && (
+        <button
+          type="button"
+          className="paused-banner"
+          onClick={() => handleUpdateSettings({ isPaused: false })}
+        >
+          剪贴板监听已暂停，点击恢复监听
+        </button>
+      )}
 
       {notice && (
         <div className="panel-notice" role="status">

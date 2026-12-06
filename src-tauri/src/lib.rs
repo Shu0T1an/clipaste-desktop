@@ -14,13 +14,16 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+    INFINITE,
+};
 
 use crate::models::{AppSettings, ClipboardItem, PasteResult, QueryParams};
 use crate::platform::clipboard::{
-    read_current_clipboard, start_clipboard_and_hotkey_thread, write_item_to_clipboard,
-    MonitorEvent,
+    capture_if_changed, read_current_clipboard, start_clipboard_and_hotkey_thread,
+    write_item_to_clipboard, MonitorEvent,
 };
 use crate::platform::paste::hide_restore_and_paste;
 use crate::platform::vibrancy::apply_acrylic;
@@ -38,14 +41,46 @@ pub struct AppState {
     pub panel_hwnd: Arc<AtomicIsize>,
 }
 
-fn ensure_single_instance() -> bool {
+fn ensure_single_instance_or_activate() -> bool {
     unsafe {
         let handle = CreateMutexW(None, false, w!("Local\\ClipasteWindowsSingleInstanceMutex"));
         if handle.is_err() {
             return true;
         }
-        GetLastError() != ERROR_ALREADY_EXISTS
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(evt) = OpenEventW(
+                EVENT_MODIFY_STATE,
+                false,
+                w!("Local\\ClipasteWindowsActivateEvent"),
+            ) {
+                let _ = SetEvent(evt);
+            }
+            return false;
+        }
+        true
     }
+}
+
+fn spawn_activate_watcher(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("clipaste-activate-watcher".to_string())
+        .spawn(move || unsafe {
+            let Ok(evt) = CreateEventW(None, false, false, w!("Local\\ClipasteWindowsActivateEvent"))
+            else {
+                return;
+            };
+            loop {
+                if WaitForSingleObject(evt, INFINITE) == WAIT_OBJECT_0 {
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        show_panel_internal(&handle, None);
+                    });
+                } else {
+                    break;
+                }
+            }
+        })
+        .ok();
 }
 
 fn resolve_dark_mode(theme: &str) -> bool {
@@ -58,6 +93,15 @@ fn show_panel_internal(app: &AppHandle, captured_fg: Option<isize>) {
     let fg = captured_fg.unwrap_or_else(get_foreground_hwnd_raw);
     if fg != 0 && fg != panel_raw {
         state.previous_hwnd.store(fg, Ordering::SeqCst);
+    }
+
+    // Catch up any missed clipboard change right before showing
+    if !state.paused.load(Ordering::Relaxed) {
+        if let Some(new_item) = capture_if_changed(state.storage.icons_dir()) {
+            if let Ok(saved) = state.storage.upsert_item(new_item) {
+                let _ = app.emit("clipboard:new", saved);
+            }
+        }
     }
 
     if let Some(window) = app.get_webview_window("main") {
@@ -227,13 +271,18 @@ fn quit_app(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if !ensure_single_instance() {
+    if !ensure_single_instance_or_activate() {
         return;
     }
 
     let storage = Arc::new(Storage::open_default().expect("failed to initialize Clipaste storage"));
-    let initial_settings = storage.get_settings();
-    let paused = Arc::new(AtomicBool::new(initial_settings.is_paused));
+    let mut initial_settings = storage.get_settings();
+    // Never keep monitoring silently paused across cold restarts
+    if initial_settings.is_paused {
+        initial_settings.is_paused = false;
+        let _ = storage.save_settings(&initial_settings);
+    }
+    let paused = Arc::new(AtomicBool::new(false));
     let pinned = Arc::new(AtomicBool::new(initial_settings.is_pinned));
 
     let media_storage = Arc::clone(&storage);
@@ -315,14 +364,15 @@ pub fn run() {
 
             // Build system tray
             let show_item = MenuItem::with_id(app, "toggle", "显示 / 隐藏面板 (Ctrl+Shift+V)", true, None::<&str>)?;
-            let pause_item = MenuItem::with_id(app, "pause", "暂停 / 恢复剪贴板监听", true, None::<&str>)?;
+            let pause_item = MenuItem::with_id(app, "pause", "暂停剪贴板监听", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Clipaste", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
 
+            let pause_item_handle = pause_item.clone();
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
                 .tooltip("Clipaste Windows (Ctrl+Shift+V)")
-                .on_menu_event(|app, event| match event.id().as_ref() {
+                .on_menu_event(move |app, event| match event.id().as_ref() {
                     "toggle" => toggle_panel_internal(app, None),
                     "pause" => {
                         let state = app.state::<AppState>();
@@ -333,6 +383,11 @@ pub fn run() {
                         if let Ok(mut guard) = state.settings.lock() {
                             *guard = s.clone();
                         }
+                        let _ = pause_item_handle.set_text(if s.is_paused {
+                            "恢复剪贴板监听（当前已暂停）"
+                        } else {
+                            "暂停剪贴板监听"
+                        });
                         let _ = app.emit("settings:changed", s);
                     }
                     "quit" => app.exit(0),
@@ -374,6 +429,8 @@ pub fn run() {
                     }
                 },
             )?;
+
+            spawn_activate_watcher(app_handle.clone());
 
             // Position and present the bottom panel on launch so user immediately gets feedback
             show_panel_internal(&app_handle, None);

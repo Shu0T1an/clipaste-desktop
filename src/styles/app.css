@@ -361,6 +361,24 @@ body,
 }
 
 /* Status Notice Pill */
+.paused-banner {
+  position: absolute;
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 14px;
+  border: none;
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.94);
+  color: #ffffff;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
+  z-index: 41;
+  cursor: pointer;
+}
+
 .panel-notice {
   position: absolute;
   top: 48px;
