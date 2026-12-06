@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Clipaste Windows — 视觉语言交互预览</title>
+  <link rel="stylesheet" href="../design/tokens.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      font-family: var(--font-sans);
+      color: var(--text-primary);
+      overflow: hidden;
+      user-select: none;
+    }
+
+    /* Simulated pastel desktop wallpaper so Acrylic glass effect is clearly visible */
+    .desktop-stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      background:
+        radial-gradient(circle at 18% 82%, rgba(114, 212, 232, 0.85), transparent 46%),
+        radial-gradient(circle at 46% 74%, rgba(173, 224, 198, 0.80), transparent 44%),
+        radial-gradient(circle at 72% 84%, rgba(242, 206, 178, 0.78), transparent 44%),
+        radial-gradient(circle at 86% 24%, rgba(164, 192, 248, 0.75), transparent 48%),
+        linear-gradient(135deg, #dce8f5 0%, #e9f2ec 50%, #e8e2f4 100%);
+      transition: background 240ms ease;
+    }
+    [data-theme="dark"] .desktop-stage {
+      background:
+        radial-gradient(circle at 18% 82%, rgba(34, 96, 128, 0.65), transparent 46%),
+        radial-gradient(circle at 52% 76%, rgba(44, 96, 86, 0.58), transparent 46%),
+        radial-gradient(circle at 82% 84%, rgba(92, 62, 118, 0.62), transparent 44%),
+        linear-gradient(135deg, #0d1118 0%, #111824 55%, #161322 100%);
+    }
+
+    /* Demo toolbar at top of stage (not part of actual app) */
+    .demo-bar {
+      position: absolute;
+      top: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 16px;
+      border-radius: 9999px;
+      background: rgba(255, 255, 255, 0.78);
+      backdrop-filter: blur(18px);
+      border: 1px solid rgba(15, 23, 42, 0.08);
+      box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+      font-size: 12px;
+      color: #1e293b;
+    }
+    [data-theme="dark"] .demo-bar {
+      background: rgba(24, 26, 32, 0.82);
+      border-color: rgba(255, 255, 255, 0.12);
+      color: #f1f5f9;
+    }
+    .demo-bar button {
+      border: 1px solid rgba(128, 128, 128, 0.25);
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      padding: 4px 10px;
+      border-radius: 9999px;
+      cursor: pointer;
+    }
+    .demo-bar button:hover { background: rgba(128, 128, 128, 0.14); }
+
+    .accent-dots { display: flex; gap: 6px; align-items: center; }
+    .accent-dot {
+      width: 14px; height: 14px; border-radius: 50%; cursor: pointer;
+      border: 2px solid transparent; transition: transform 120ms ease;
+    }
+    .accent-dot:hover { transform: scale(1.15); }
+    .accent-dot.active { border-color: currentColor; }
+
+    /* ================================================================
+       Actual Clipaste Horizontal Bottom Panel
+       ================================================================ */
+    .clipaste-panel {
+      width: 100%;
+      height: var(--panel-horizontal-height);
+      background: var(--surface-panel-acrylic);
+      backdrop-filter: blur(36px) saturate(165%);
+      -webkit-backdrop-filter: blur(36px) saturate(165%);
+      border-top: 1px solid var(--surface-panel-top-edge);
+      display: flex;
+      flex-direction: column;
+      animation: panelEnter var(--duration-panel) var(--ease-panel) both;
+    }
+
+    @keyframes panelEnter {
+      from { opacity: 0; transform: translateY(20px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Header */
+    .panel-header {
+      display: grid;
+      grid-template-columns: 28px 1fr 28px;
+      align-items: center;
+      padding: var(--header-padding-top) var(--header-padding-x) var(--header-padding-bottom);
+      margin-bottom: 2px;
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 9999px;
+      background: transparent;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background var(--duration-fast) ease, color var(--duration-fast) ease;
+    }
+    .icon-btn:hover { background: var(--surface-tab-hover); color: var(--text-primary); }
+    .icon-btn.pinned { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+
+    .header-center {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .tab-strip {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .tab-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 12px;
+      border-radius: 9999px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all var(--duration-base) ease;
+    }
+    .tab-pill:hover {
+      background: var(--surface-tab-hover);
+      color: var(--text-primary);
+    }
+    .tab-pill.active {
+      background: var(--surface-tab-active);
+      border-color: var(--surface-tab-active-border);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .header-divider {
+      width: 1px;
+      height: 14px;
+      background: var(--surface-divider);
+      margin: 0 2px;
+    }
+
+    /* Expandable Search Pill */
+    .search-pill {
+      height: var(--search-height);
+      width: var(--search-width-collapsed);
+      border-radius: 9999px;
+      background: var(--surface-search-bg);
+      border: 1px solid var(--surface-search-border);
+      display: flex;
+      align-items: center;
+      overflow: hidden;
+      transition: width var(--duration-search) var(--ease-search), border-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease;
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+    }
+    .search-pill.expanded {
+      width: var(--search-width-expanded);
+      border-color: var(--accent);
+      box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 22%, transparent);
+    }
+    .search-trigger {
+      width: 26px;
+      height: 26px;
+      flex: 0 0 26px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .search-input {
+      flex: 1;
+      min-width: 0;
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      padding-right: 10px;
+      opacity: 0;
+      transition: opacity 160ms ease;
+    }
+    .search-pill.expanded .search-input { opacity: 1; }
+
+    /* Horizontal Card Track */
+    .card-track {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: var(--card-gap);
+      padding: var(--card-track-padding-y) var(--card-track-padding-x);
+      overflow-x: auto;
+      overflow-y: hidden;
+      scrollbar-width: none;
+    }
+    .card-track::-webkit-scrollbar { display: none; }
+
+    /* Card */
+    .clip-card {
+      position: relative;
+      flex: 0 0 var(--card-size);
+      width: var(--card-size);
+      height: var(--card-size);
+      border-radius: var(--card-radius);
+      background: var(--surface-card);
+      box-shadow: var(--surface-card-shadow);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      cursor: pointer;
+      transition: transform 140ms ease, box-shadow 140ms ease;
+    }
+    .clip-card::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: var(--card-radius);
+      border: 1px solid var(--surface-card-border);
+      pointer-events: none;
+      transition: border-color 140ms ease, border-width 140ms ease;
+    }
+    .clip-card.selected::after {
+      border: var(--card-selected-ring) solid var(--accent);
+    }
+    .clip-card:hover { transform: translateY(-1px); }
+
+    /* Card Header */
+    .card-header {
+      height: var(--card-header-height);
+      padding: 0 12px 0 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 0.5px solid var(--header-bottom-edge);
+      flex-shrink: 0;
+    }
+    [data-theme="dark"] .card-header {
+      filter: brightness(0.92);
+    }
+
+    .app-badge {
+      width: var(--card-icon-size);
+      height: var(--card-icon-size);
+      border-radius: var(--card-icon-radius);
+      background: rgba(255, 255, 255, 0.94);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 18px;
+      flex-shrink: 0;
+    }
+
+    .header-meta {
+      text-align: right;
+      min-width: 0;
+    }
+    .header-type {
+      font-size: var(--text-title);
+      font-weight: 700;
+      color: var(--header-fg);
+      line-height: 1.25;
+      white-space: nowrap;
+    }
+    .header-time {
+      font-size: var(--text-caption);
+      font-weight: 500;
+      color: var(--header-fg-muted);
+      line-height: 1.25;
+      margin-top: 2px;
+    }
+
+    /* Card Body */
+    .card-body {
+      flex: 1;
+      padding: var(--card-body-padding);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .text-content {
+      font-size: var(--text-body);
+      line-height: 1.55;
+      color: var(--text-primary);
+      display: -webkit-box;
+      -webkit-line-clamp: 8;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+    .code-content {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.52;
+      color: var(--text-primary);
+    }
+    .tok-kw { color: #a855f7; font-weight: 600; }
+    .tok-str { color: #16a34a; }
+
+    .link-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 9px;
+      background: var(--surface-pill-bg);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .image-frame {
+      flex: 1;
+      border-radius: 6px;
+      border: 1px solid var(--surface-card-border);
+      background-image:
+        linear-gradient(45deg, var(--checker-dark) 25%, transparent 25%),
+        linear-gradient(-45deg, var(--checker-dark) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, var(--checker-dark) 75%),
+        linear-gradient(-45deg, transparent 75%, var(--checker-dark) 75%);
+      background-size: 16px 16px;
+      background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 8px;
+    }
+    .mock-screenshot {
+      width: 100%;
+      height: 100%;
+      border-radius: 4px;
+      background: var(--surface-card);
+      border: 1px solid rgba(15, 23, 42, 0.1);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+      padding: 8px;
+      display: grid;
+      grid-template-columns: 38px 1fr;
+      gap: 8px;
+    }
+    .mock-sidebar { display: flex; flex-direction: column; gap: 5px; }
+    .mock-line { height: 5px; border-radius: 3px; background: rgba(100, 116, 139, 0.22); }
+    .mock-line.accent { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+    .mock-main { display: flex; flex-direction: column; gap: 7px; }
+    .mock-box { height: 22px; border-radius: 4px; background: rgba(100, 116, 139, 0.10); }
+
+    /* Bottom accessories */
+    .quick-paste-badge {
+      position: absolute;
+      right: 12px;
+      bottom: 10px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-tertiary);
+      pointer-events: none;
+    }
+    .fav-btn {
+      position: absolute;
+      left: 10px;
+      bottom: 8px;
+      width: 24px;
+      height: 24px;
+      border: none;
+      border-radius: 9999px;
+      background: var(--surface-pill-bg);
+      color: var(--text-tertiary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      cursor: pointer;
+      transition: opacity 150ms ease, color 150ms ease;
+    }
+    .clip-card:hover .fav-btn,
+    .clip-card.selected .fav-btn,
+    .fav-btn.active { opacity: 1; }
+    .fav-btn.active { color: #f59e0b; }
+  </style>
+</head>
+<body>
+  <div class="desktop-stage">
+    <div class="demo-bar">
+      <strong>Clipaste Windows 视觉预览</strong>
+      <button id="themeToggle">切换深色 / 浅色</button>
+      <div class="accent-dots" id="accentDots" title="切换强调色"></div>
+    </div>
+
+    <section class="clipaste-panel" aria-label="Clipaste Clipboard Panel">
+      <header class="panel-header">
+        <button class="icon-btn" id="pinBtn" title="固定面板">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>
+          </svg>
+        </button>
+
+        <div class="header-center">
+          <nav class="tab-strip" id="tabStrip">
+            <button class="tab-pill active" data-filter="all">全部</button>
+            <button class="tab-pill" data-filter="favorites">★ 收藏</button>
+            <span class="header-divider"></span>
+            <button class="tab-pill" data-filter="text">文本</button>
+            <button class="tab-pill" data-filter="link">链接</button>
+            <button class="tab-pill" data-filter="image">图片</button>
+            <button class="tab-pill" data-filter="code">代码</button>
+          </nav>
+
+          <span class="header-divider"></span>
+
+          <button class="icon-btn" title="更多分组">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>
+            </svg>
+          </button>
+
+          <div class="search-pill" id="searchPill">
+            <button class="search-trigger" id="searchBtn" title="搜索历史 (Ctrl+F)">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+              </svg>
+            </button>
+            <input class="search-input" id="searchInput" type="text" placeholder="搜索剪贴板历史…" />
+          </div>
+        </div>
+
+        <span></span>
+      </header>
+
+      <main class="card-track" id="cardTrack"></main>
+    </section>
+  </div>
+
+  <script>
+    const accents = [
+      ["#4D80E8", "Blue"], ["#7D57E8", "Purple"], ["#40BDD9", "Cyan"],
+      ["#299E8F", "Teal"], ["#FA871F", "Orange"], ["#E85994", "Pink"]
+    ];
+
+    const items = [
+      { id: 1, type: "image", label: "图片", time: "今天 21:51", headerColor: "#8FB3F8", icon: "🖼️", fav: false },
+      { id: 2, type: "link",  label: "链接", time: "今天 21:50", headerColor: "#F5B90A", icon: "🌐", url: "https://cdn.nodeimage.com/i/RgZZ6F1h.webp", fav: false },
+      { id: 3, type: "image", label: "图片", time: "今天 21:50", headerColor: "#8FB3F8", icon: "🖼️", fav: true },
+      { id: 4, type: "code",  label: "代码", time: "今天 21:48", headerColor: "#F5B90A", icon: "🌐",
+        html: `Clipaste is <span class="tok-kw">a</span> Windows clipboard manager built <span class="tok-kw">with</span> <b>Tauri 2</b> <span class="tok-kw">and</span> <b>Rust</b>.<br/><br/>Its core goal is simple: <b>stay fast, smooth, and memory-efficient</b> even when history grows large.`, fav: false },
+      { id: 5, type: "text",  label: "文本", time: "今天 21:47", headerColor: "#9B61F5", icon: "🎬", text: "D:\\Project\\Clipaste-Windows\\docs\\design-system.md", fav: false },
+      { id: 6, type: "text",  label: "文本", time: "今天 21:23", headerColor: "#F5B90A", icon: "🌐", text: "🎉 v0.1.0 Windows 视觉语言与设计规范已锁定", fav: false },
+      { id: 7, type: "text",  label: "文本", time: "今天 21:10", headerColor: "#5C7BF2", icon: "💻", text: "✨ 本次更新\n\n🔧 修复\n- 优化高 DPI 与多屏场景下的贴底定位\n- 修复 Excel / WPS 复制表格时的格式识别", fav: false }
+    ];
+
+    let selectedId = 1;
+    let activeFilter = "all";
+    let query = "";
+
+    const track = document.getElementById("cardTrack");
+    const searchPill = document.getElementById("searchPill");
+    const searchInput = document.getElementById("searchInput");
+
+    function render() {
+      const visible = items.filter(it => {
+        if (activeFilter === "favorites" && !it.fav) return false;
+        if (activeFilter !== "all" && activeFilter !== "favorites" && it.type !== activeFilter) return false;
+        if (query) {
+          const hay = (it.text || it.url || it.label || "").toLowerCase();
+          if (!hay.includes(query.toLowerCase())) return false;
+        }
+        return true;
+      });
+
+      track.innerHTML = visible.map((it, idx) => {
+        let body = "";
+        if (it.type === "image") {
+          body = `<div class="image-frame"><div class="mock-screenshot">
+            <div class="mock-sidebar"><div class="mock-line accent"></div><div class="mock-line"></div><div class="mock-line"></div><div class="mock-line"></div></div>
+            <div class="mock-main"><div class="mock-box"></div><div class="mock-box"></div><div class="mock-box"></div></div>
+          </div></div>`;
+        } else if (it.type === "link") {
+          body = `<div class="link-pill"><span>🌐</span><span>${it.url}</span></div>`;
+        } else if (it.type === "code") {
+          body = `<div class="text-content code-content">${it.html}</div>`;
+        } else {
+          body = `<div class="text-content" style="white-space:pre-line">${it.text}</div>`;
+        }
+
+        return `
+          <article class="clip-card ${it.id === selectedId ? "selected" : ""}" data-id="${it.id}">
+            <div class="card-header" style="background:${it.headerColor}">
+              <div class="app-badge">${it.icon}</div>
+              <div class="header-meta">
+                <div class="header-type">${it.label}</div>
+                <div class="header-time">${it.time}</div>
+              </div>
+            </div>
+            <div class="card-body">${body}</div>
+            <button class="fav-btn ${it.fav ? "active" : ""}" data-fav="${it.id}" title="收藏">${it.fav ? "★" : "☆"}</button>
+            ${idx < 9 ? `<span class="quick-paste-badge">Alt ${idx + 1}</span>` : ""}
+          </article>
+        `;
+      }).join("");
+    }
+
+    track.addEventListener("click", (e) => {
+      const favBtn = e.target.closest("[data-fav]");
+      if (favBtn) {
+        const id = Number(favBtn.dataset.fav);
+        const item = items.find(x => x.id === id);
+        if (item) { item.fav = !item.fav; render(); }
+        return;
+      }
+      const card = e.target.closest(".clip-card");
+      if (card) { selectedId = Number(card.dataset.id); render(); }
+    });
+
+    // Map vertical wheel to horizontal scroll
+    track.addEventListener("wheel", (e) => {
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        track.scrollLeft += e.deltaY;
+      }
+    }, { passive: false });
+
+    document.getElementById("tabStrip").addEventListener("click", (e) => {
+      const btn = e.target.closest(".tab-pill");
+      if (!btn) return;
+      activeFilter = btn.dataset.filter;
+      document.querySelectorAll(".tab-pill").forEach(b => b.classList.toggle("active", b === btn));
+      render();
+    });
+
+    document.getElementById("pinBtn").addEventListener("click", (e) => {
+      e.currentTarget.classList.toggle("pinned");
+    });
+
+    document.getElementById("searchBtn").addEventListener("click", () => {
+      searchPill.classList.add("expanded");
+      searchInput.focus();
+    });
+    searchInput.addEventListener("blur", () => {
+      if (!searchInput.value.trim()) searchPill.classList.remove("expanded");
+    });
+    searchInput.addEventListener("input", () => {
+      query = searchInput.value.trim();
+      render();
+    });
+
+    document.getElementById("themeToggle").addEventListener("click", () => {
+      const root = document.documentElement;
+      root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+    });
+
+    const dots = document.getElementById("accentDots");
+    accents.forEach(([hex, name], i) => {
+      const dot = document.createElement("span");
+      dot.className = "accent-dot" + (i === 0 ? " active" : "");
+      dot.style.background = hex;
+      dot.title = name;
+      dot.addEventListener("click", () => {
+        document.documentElement.style.setProperty("--accent", hex);
+        dots.querySelectorAll(".accent-dot").forEach(d => d.classList.remove("active"));
+        dot.classList.add("active");
+      });
+      dots.appendChild(dot);
+    });
+
+    render();
+  </script>
+</body>
+</html>
