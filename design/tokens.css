@@ -97,6 +97,24 @@
 
   /* --- Default App Dominant Fallback --- */
   --card-header-fallback: #525866;
+
+  /* --- Settings Window Tokens (Light) --- */
+  --settings-window-width: 860px;
+  --settings-window-height: 660px;
+  --settings-sidebar-width: 198px;
+  --settings-sidebar-radius: 24px;
+  --settings-group-radius: 12px;
+  --settings-nav-radius: 10px;
+  --settings-bg: #F5F6F8;
+  --settings-sidebar-bg: #FFFFFF;
+  --settings-sidebar-border: rgba(15, 23, 42, 0.06);
+  --settings-sidebar-shadow: 0 8px 20px rgba(15, 23, 42, 0.06);
+  --settings-group-bg: #FFFFFF;
+  --settings-group-border: rgba(15, 23, 42, 0.06);
+  --settings-row-divider: rgba(15, 23, 42, 0.06);
+  --settings-control-bg: rgba(15, 23, 42, 0.055);
+  --settings-control-hover: rgba(15, 23, 42, 0.09);
+  --settings-switch-off: rgba(15, 23, 42, 0.16);
 }
 
 [data-theme="dark"] {
@@ -124,6 +142,18 @@
   --text-secondary: rgba(255, 255, 255, 0.64);
   --text-tertiary: rgba(255, 255, 255, 0.42);
   --header-bottom-edge: rgba(255, 255, 255, 0.10);
+
+  /* --- Settings Window Tokens (Dark) --- */
+  --settings-bg: #14161B;
+  --settings-sidebar-bg: #1B1E24;
+  --settings-sidebar-border: rgba(255, 255, 255, 0.08);
+  --settings-sidebar-shadow: 0 10px 24px rgba(0, 0, 0, 0.32);
+  --settings-group-bg: #1C1F26;
+  --settings-group-border: rgba(255, 255, 255, 0.08);
+  --settings-row-divider: rgba(255, 255, 255, 0.07);
+  --settings-control-bg: rgba(255, 255, 255, 0.08);
+  --settings-control-hover: rgba(255, 255, 255, 0.13);
+  --settings-switch-off: rgba(255, 255, 255, 0.20);
 }
 
 /* Reduced motion accessibility */
