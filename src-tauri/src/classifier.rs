@@ -163,7 +163,7 @@ mod tests {
             ContentType::Code
         );
         assert_eq!(
-            classify_text("D:\\Project\\Clipaste-Windows\\README.md"),
+            classify_text("C:\\Projects\\demo\\README.md"),
             ContentType::Text
         );
         assert_eq!(classify_text("今天下午三点开会"), ContentType::Text);
