@@ -28,3 +28,8 @@ Desktop.ini
 *.db
 *.db-shm
 *.db-wal
+
+# Local agent / test artifacts
+.orca/
+test-results/
+playwright-report/
