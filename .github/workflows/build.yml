@@ -11,8 +11,14 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  # `gh release create` on a tag produces two runs for the same refs/tags/vX.Y.Z
+  # (push for the tag, release for the published release). Without the event name in
+  # the group they share one concurrency slot, so the release run cancels the tag-push
+  # build (or is cancelled by it) and no artifacts ever reach the release.
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  # Only superseded pull request runs should be cancelled; main, tag and release runs
+  # must be allowed to finish so their artifacts exist.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
