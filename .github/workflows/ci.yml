@@ -1,0 +1,34 @@
+name: CI
+
+# Browser e2e (Playwright + Tauri invoke mock) and the Windows hotkey smoke test,
+# both provided as reusable workflows by Shu0T1an/qa-toolkit (tag v1).
+# See tests/e2e/*.spec.ts, tests/smoke/hotkey-smoke.ps1 and playwright.config.ts.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-web:
+    name: Playwright (Chromium)
+    uses: Shu0T1an/qa-toolkit/.github/workflows/e2e-web.yml@v1
+    with:
+      node-version: '20'
+      playwright-config: 'playwright.config.ts'
+      install-command: 'npm ci'
+      test-command: 'npx playwright test'
+
+  smoke-windows:
+    name: Windows smoke
+    uses: Shu0T1an/qa-toolkit/.github/workflows/smoke-windows.yml@v1
+    with:
+      node-version: '20'
+      install-command: 'npm ci'
+      app-build-command: 'npm run tauri build -- --debug'
+      app-exe-path: 'src-tauri/target/debug/clipaste-desktop.exe'
+      smoke-script: 'tests/smoke/hotkey-smoke.ps1'
