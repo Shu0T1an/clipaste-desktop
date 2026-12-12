@@ -697,23 +697,22 @@ try {
     $persisted = $false
 
     # Other clipboard owners may overwrite the payload right away, so retry the
-    # write a few times before declaring the capture broken.
+    # write a few times before declaring the capture broken. The clipboard is
+    # left alone for a moment after writing so the application can read it.
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         Set-ClipboardText -Text $payload
-        if (-not (Wait-ClipboardText -Text $payload -TimeoutSeconds 5)) {
-            Write-Host "      attempt $attempt : the clipboard was overwritten before it could be read" -ForegroundColor DarkGray
-            continue
-        }
+        Start-Sleep -Milliseconds 1200
 
         $persisted = Wait-Until -Condition {
             foreach ($name in @('clipaste.db', 'clipaste.db-wal')) {
                 if (Test-FileContainsText -Path (Join-Path $dataDir $name) -Text $payload) { return $true }
             }
             return $false
-        } -TimeoutSeconds 8 -PollMilliseconds 250
+        } -TimeoutSeconds 8 -PollMilliseconds 500
 
         if ($persisted) { break }
-        Write-Host "      attempt $attempt : payload not in the history database yet" -ForegroundColor DarkGray
+        $currentClipboard = Get-ClipboardText
+        Write-Host "      attempt $attempt : payload not in the history database yet (clipboard: '$currentClipboard', app alive: $(-not $app.Process.HasExited))" -ForegroundColor DarkGray
     }
 
     Assert-Condition -Condition ([bool]$persisted) -Name 'clipboard payload was stored in the history database' -Detail $dataDir
