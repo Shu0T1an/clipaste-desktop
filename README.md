@@ -141,3 +141,5 @@ clipaste-desktop/
 ## 协议
 
 本项目基于 [MIT License](LICENSE) 开源，Copyright (c) 2026 ts。
+
+<!-- docs-only PR used to verify the CI paths-ignore filter; safe to close. -->
