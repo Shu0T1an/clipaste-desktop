@@ -677,92 +677,12 @@ try {
         Add-Check -State 'PASS' -Name 'panel starts hidden'
     }
 
-    # 3. Original window --------------------------------------------------
-    Write-Section 'Original window and hotkey'
-
-    $windowSuffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
-    $target = New-TargetWindow -Title "Clipaste smoke target $windowSuffix" -Text 'paste here' -Width 460 -Height 220
-    if (-not (Wait-WindowVisible -Title $target.Title -TimeoutSeconds $TimeoutSeconds)) {
-        Add-Check -State 'FAIL' -Name 'original window became visible'
-        throw "target window '$($target.Title)' never became visible"
-    }
-    Add-Check -State 'PASS' -Name 'original window became visible' -Detail $target.Title
-
-    Initialize-SmokeNative
-    [void][ClipasteSmoke.Native]::Activate([IntPtr]$target.Handle)
-    if (-not (Wait-Until -Condition { -not (Test-WindowVisibleByHandle -Handle $panelHandle) } -TimeoutSeconds $TimeoutSeconds)) {
-        Add-Check -State 'FAIL' -Name 'panel hid when the original window took focus'
-        throw 'the panel stayed visible after the original window took focus'
-    }
-    Add-Check -State 'PASS' -Name 'panel hid when the original window took focus'
-
-    Send-Hotkey -Keys $Hotkey -Handle ([IntPtr]$target.Handle) -RequireForeground
-    Add-Check -State 'PASS' -Name "hotkey '$Hotkey' was sent to the original window"
-
-    if (-not (Wait-WindowVisible -Handle $panelHandle -TimeoutSeconds $TimeoutSeconds)) {
-        Add-Check -State 'FAIL' -Name "panel appeared after '$Hotkey'" -Detail 'another process may own the chord; pass -Hotkey with a seeded profile'
-        throw "panel did not become visible after sending '$Hotkey'"
-    }
-    Add-Check -State 'PASS' -Name "panel appeared after '$Hotkey'"
-
-    # 4. Panel geometry: bottom-docked and spanning the monitor work area --
-    Add-Type -AssemblyName System.Windows.Forms
-    $screen = [System.Windows.Forms.Screen]::FromHandle($panelHandle)
-    $work = $screen.WorkingArea
-    $script:WorkArea = [pscustomobject]@{
-        left   = $work.Left
-        top    = $work.Top
-        right  = $work.Right
-        bottom = $work.Bottom
-        width  = $work.Width
-        height = $work.Height
-    }
-
-    $rect = Get-WindowRect -Handle $panelHandle
-    $script:PanelRect = [pscustomobject]@{
-        left   = $rect.Left
-        top    = $rect.Top
-        right  = $rect.Right
-        bottom = $rect.Bottom
-        width  = $rect.Width
-        height = $rect.Height
-    }
-    Write-Host "      panel rect: $($rect.Left),$($rect.Top) $($rect.Width)x$($rect.Height)" -ForegroundColor DarkGray
-    Write-Host "      work area:  $($work.Left),$($work.Top) $($work.Width)x$($work.Height)" -ForegroundColor DarkGray
-
-    Assert-Condition -Condition ([bool]$rect.Visible) -Name 'panel is visible'
-    Assert-Condition -Condition ([math]::Abs($rect.Bottom - $work.Bottom) -le 4) -Name 'panel is flush with the bottom of the work area' -Detail "bottom $($rect.Bottom) vs $($work.Bottom)"
-    Assert-Condition -Condition ([math]::Abs($rect.Left - $work.Left) -le 8) -Name 'panel starts at the left edge of the work area' -Detail "left $($rect.Left) vs $($work.Left)"
-    Assert-Condition -Condition ([math]::Abs($rect.Width - $work.Width) -le 8) -Name 'panel spans the work area width' -Detail "width $($rect.Width) vs $($work.Width)"
-    Assert-Condition -Condition ($rect.Height -ge 100) -Name 'panel height is plausible' -Detail "$($rect.Height)px"
-
-    # 5. Enter pastes and closes the panel --------------------------------
-    Write-Section 'Enter pastes and restores focus'
-
-    Send-Hotkey -Keys 'Enter' -SkipActivate
-
-    if (-not (Wait-Until -Condition { -not (Test-WindowVisibleByHandle -Handle $panelHandle) } -TimeoutSeconds $TimeoutSeconds)) {
-        Add-Check -State 'FAIL' -Name 'panel hid after Enter'
-        throw 'panel stayed visible after pressing Enter'
-    }
-    Add-Check -State 'PASS' -Name 'panel hid after Enter'
-
-    $foreground = $null
-    if (-not (Wait-Until -Condition { (Get-ForegroundWindowTitle) -eq $target.Title } -TimeoutSeconds $TimeoutSeconds)) {
-        $foreground = Get-ForegroundWindowTitle
-        Add-Check -State 'FAIL' -Name 'focus returned to the original window' -Detail "foreground is '$foreground'"
-        throw "focus did not return to '$($target.Title)' (foreground: '$foreground')"
-    }
-    $foreground = Get-ForegroundWindowTitle
-    Add-Check -State 'PASS' -Name 'focus returned to the original window' -Detail $foreground
-
-    # 6. Clipboard capture persists into the SQLite history ---------------
+    # 3. Clipboard capture persists into the SQLite history ---------------
+    # Capture a history entry first so the panel has something to paste on a
+    # fresh profile.
     Write-Section 'Clipboard capture'
 
     Assert-Condition -Condition (-not $app.Process.HasExited) -Name 'application is still running before the clipboard check'
-
-    # Let the paste keystroke and its modifier release settle before writing again.
-    Start-Sleep -Milliseconds 1500
 
     if (-not (Wait-QuietClipboard)) {
         Add-Check -State 'SKIP' -Name 'the clipboard is quiet enough for the capture check' -Detail 'another process keeps writing the clipboard'
@@ -797,6 +717,90 @@ try {
     }
 
     Assert-Condition -Condition ([bool]$persisted) -Name 'clipboard payload was stored in the history database' -Detail $dataDir
+
+    # 4. Original window --------------------------------------------------
+    Write-Section 'Original window and hotkey'
+
+    $windowSuffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $target = New-TargetWindow -Title "Clipaste smoke target $windowSuffix" -Text 'paste here' -Width 460 -Height 220
+    if (-not (Wait-WindowVisible -Title $target.Title -TimeoutSeconds $TimeoutSeconds)) {
+        Add-Check -State 'FAIL' -Name 'original window became visible'
+        throw "target window '$($target.Title)' never became visible"
+    }
+    Add-Check -State 'PASS' -Name 'original window became visible' -Detail $target.Title
+
+    Initialize-SmokeNative
+    [void][ClipasteSmoke.Native]::Activate([IntPtr]$target.Handle)
+    if (-not (Wait-Until -Condition { -not (Test-WindowVisibleByHandle -Handle $panelHandle) } -TimeoutSeconds $TimeoutSeconds)) {
+        Add-Check -State 'FAIL' -Name 'panel hid when the original window took focus'
+        throw 'the panel stayed visible after the original window took focus'
+    }
+    Add-Check -State 'PASS' -Name 'panel hid when the original window took focus'
+
+    Send-Hotkey -Keys $Hotkey -Handle ([IntPtr]$target.Handle) -RequireForeground
+    Add-Check -State 'PASS' -Name "hotkey '$Hotkey' was sent to the original window"
+
+    if (-not (Wait-WindowVisible -Handle $panelHandle -TimeoutSeconds $TimeoutSeconds)) {
+        Add-Check -State 'FAIL' -Name "panel appeared after '$Hotkey'" -Detail 'another process may own the chord; pass -Hotkey with a seeded profile'
+        throw "panel did not become visible after sending '$Hotkey'"
+    }
+    Add-Check -State 'PASS' -Name "panel appeared after '$Hotkey'"
+
+    # 5. Panel geometry: bottom-docked and spanning the monitor work area --
+    Add-Type -AssemblyName System.Windows.Forms
+    $screen = [System.Windows.Forms.Screen]::FromHandle($panelHandle)
+    $work = $screen.WorkingArea
+    $script:WorkArea = [pscustomobject]@{
+        left   = $work.Left
+        top    = $work.Top
+        right  = $work.Right
+        bottom = $work.Bottom
+        width  = $work.Width
+        height = $work.Height
+    }
+
+    $rect = Get-WindowRect -Handle $panelHandle
+    $script:PanelRect = [pscustomobject]@{
+        left   = $rect.Left
+        top    = $rect.Top
+        right  = $rect.Right
+        bottom = $rect.Bottom
+        width  = $rect.Width
+        height = $rect.Height
+    }
+    Write-Host "      panel rect: $($rect.Left),$($rect.Top) $($rect.Width)x$($rect.Height)" -ForegroundColor DarkGray
+    Write-Host "      work area:  $($work.Left),$($work.Top) $($work.Width)x$($work.Height)" -ForegroundColor DarkGray
+
+    Assert-Condition -Condition ([bool]$rect.Visible) -Name 'panel is visible'
+    Assert-Condition -Condition ([math]::Abs($rect.Bottom - $work.Bottom) -le 4) -Name 'panel is flush with the bottom of the work area' -Detail "bottom $($rect.Bottom) vs $($work.Bottom)"
+    Assert-Condition -Condition ([math]::Abs($rect.Left - $work.Left) -le 8) -Name 'panel starts at the left edge of the work area' -Detail "left $($rect.Left) vs $($work.Left)"
+    Assert-Condition -Condition ([math]::Abs($rect.Width - $work.Width) -le 8) -Name 'panel spans the work area width' -Detail "width $($rect.Width) vs $($work.Width)"
+    Assert-Condition -Condition ($rect.Height -ge 100) -Name 'panel height is plausible' -Detail "$($rect.Height)px"
+
+    # 6. Enter pastes the captured item and closes the panel --------------
+    Write-Section 'Enter pastes and restores focus'
+
+    Send-Hotkey -Keys 'Enter' -SkipActivate
+
+    if (-not (Wait-Until -Condition { -not (Test-WindowVisibleByHandle -Handle $panelHandle) } -TimeoutSeconds $TimeoutSeconds)) {
+        Add-Check -State 'FAIL' -Name 'panel hid after Enter'
+        throw 'panel stayed visible after pressing Enter'
+    }
+    Add-Check -State 'PASS' -Name 'panel hid after Enter'
+
+    $foreground = $null
+    if (-not (Wait-Until -Condition { (Get-ForegroundWindowTitle) -eq $target.Title } -TimeoutSeconds $TimeoutSeconds)) {
+        $foreground = Get-ForegroundWindowTitle
+        Add-Check -State 'FAIL' -Name 'focus returned to the original window' -Detail "foreground is '$foreground'"
+        throw "focus did not return to '$($target.Title)' (foreground: '$foreground')"
+    }
+    $foreground = Get-ForegroundWindowTitle
+    Add-Check -State 'PASS' -Name 'focus returned to the original window' -Detail $foreground
+
+    # 7. Paste round trip: Enter copied the captured item to the clipboard and
+    #    sent Ctrl+V to the original window.
+    $pasted = Get-ClipboardText
+    Assert-Condition -Condition ($pasted -eq $payload) -Name 'pasting put the captured payload on the clipboard' -Detail "clipboard: '$pasted'"
 
     $status = 'PASS'
     $exitCode = 0
