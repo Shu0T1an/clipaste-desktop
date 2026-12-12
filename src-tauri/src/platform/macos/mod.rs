@@ -3,6 +3,12 @@
 //! Every capability is reported as unsupported: this module only proves the
 //! interface compiles and that the app can start on macOS without Win32 code.
 //! The real NSPasteboard / CGEvent implementations land in M1.
+//!
+//! Interface contract v1.1: `data_dir()`, `PanelPlacement::window_handle()`,
+//! `WatchContext.initial_shortcut`; the `#[cfg(test)]` block at the bottom is
+//! the acceptance evidence that `ClipboardWatch::start` fails with
+//! `ErrorCode::Unsupported` instead of panicking, and that `paste_to_focus`
+//! degrades to `{pasted:false, copied:true, reason:unsupported}`.
 
 use std::path::{Path, PathBuf};
 
@@ -14,16 +20,17 @@ use crate::platform::traits::{
     SingleInstance, SourceApp,
 };
 use crate::platform::types::{
-    AppearanceImpl, AutostartImpl, CapabilitySet, ForegroundHandle, HotkeyImpl, IoHost, PanelRect,
-    PasteHost, PasteReason, PlatformError, PlatformResult, PlacementImpl, SingleInstanceImpl,
-    SourceAppImpl, SourceAppInfo, Support, WatchContext, WatchHost,
+    AppearanceImpl, AutostartImpl, CapabilitySet, ErrorCode, ForegroundHandle, HotkeyImpl, IoHost,
+    PanelRect, PasteHost, PasteReason, PlatformError, PlatformResult, PlacementImpl,
+    SingleInstanceImpl, SourceAppImpl, SourceAppInfo, Support, WatchContext, WatchHost,
 };
 
 const UNSUPPORTED_WATCH: &str = "macOS 骨架版本暂不支持后台剪贴板监听（M1 接入 NSPasteboard）";
 const UNSUPPORTED_MATERIAL: &str = "macOS 骨架版本暂不支持毛玻璃材质";
 
-/// `~/Library/Application Support` (fallback: temp dir).
-pub fn data_base_dir() -> PathBuf {
+/// `~/Library/Application Support` (fallback: temp dir); contract v1.1
+/// `data_dir()` entry point.
+pub fn data_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
         return PathBuf::from(home)
             .join("Library")
@@ -35,11 +42,6 @@ pub fn data_base_dir() -> PathBuf {
 /// Nothing to migrate on macOS in M0.
 pub fn migrate_legacy_autostart(_enabled: bool) -> PlatformResult<()> {
     Ok(())
-}
-
-/// No window handle concept is exposed by the skeleton layer.
-pub fn window_handle(_window: &WebviewWindow) -> Option<ForegroundHandle> {
-    None
 }
 
 pub fn capabilities() -> CapabilitySet {
@@ -193,6 +195,11 @@ impl Appearance for AppearanceImpl {
 }
 
 impl PanelPlacement for PlacementImpl {
+    fn window_handle(&self, window: &WebviewWindow) -> Option<ForegroundHandle> {
+        let _ = window;
+        None
+    }
+
     fn panel_rect(&self) -> PanelRect {
         // Centered overlay fallback for the skeleton.
         PanelRect {
@@ -257,6 +264,71 @@ impl SingleInstance for SingleInstanceImpl {
     fn support(&self) -> Support {
         Support::None {
             note: "macOS 骨架版本暂未装配单实例插件",
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Contract v1.1 acceptance evidence (no Win32/macOS/X11 API needed):
+// a skeleton `start()` must return `Unsupported`, never panic, and a skeleton
+// paste must report `{pasted:false, copied:true, reason:unsupported}`.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod skeleton_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, RwLock};
+
+    fn ctx() -> WatchContext {
+        WatchContext {
+            paused: Arc::new(AtomicBool::new(false)),
+            ignored_apps: Arc::new(RwLock::new(HashSet::new())),
+            icons_dir: std::env::temp_dir(),
+            initial_shortcut: Some("Ctrl+Shift+V".to_string()),
+            on_event: Box::new(|_event| {}),
+        }
+    }
+
+    #[test]
+    fn clipboard_watch_start_is_unsupported_and_does_not_panic() {
+        let host = WatchHost;
+        let result = host.start(ctx());
+        let error = result.expect_err("skeleton ClipboardWatch::start must fail");
+        assert_eq!(error.code, ErrorCode::Unsupported, "error = {error:?}");
+        assert!(!host.is_running());
+        host.stop();
+    }
+
+    #[test]
+    fn paste_degrades_to_unsupported_with_copied_true() {
+        let result = PasteHost.paste_to_focus(None, None);
+        assert!(!result.pasted);
+        assert!(result.copied, "content must stay available for manual paste");
+        assert_eq!(result.reason, Some(PasteReason::Unsupported));
+        assert!(result.message.is_some(), "user-facing message must exist");
+    }
+
+    #[test]
+    fn every_capability_is_none_on_the_skeleton() {
+        let caps = capabilities();
+        for (name, support) in [
+            ("clipboard_watch", caps.clipboard_watch),
+            ("image_types", caps.image_types),
+            ("file_types", caps.file_types),
+            ("auto_paste", caps.auto_paste),
+            ("hotkey", caps.hotkey),
+            ("autostart", caps.autostart),
+            ("material", caps.material),
+            ("single_instance", caps.single_instance),
+            ("source_app", caps.source_app),
+            ("panel_anchor", caps.panel_anchor),
+        ] {
+            assert!(
+                !matches!(support, Support::Full),
+                "{name} must not be Full on the skeleton"
+            );
         }
     }
 }

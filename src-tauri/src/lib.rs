@@ -20,8 +20,8 @@ use crate::models::{
 };
 use crate::platform::{
     Appearance, Autostart, CapabilitySet, ClipboardIo, ClipboardWatch, ForegroundHandle,
-    HotkeyHost, MonitorEvent, PanelPlacement, Paster, Platform, SingleInstance, SourceApp,
-    WatchContext,
+    HotkeyHost, MonitorEvent, PanelPlacement, PasteReason, Paster, Platform, SingleInstance,
+    SourceApp, WatchContext,
 };
 use crate::storage::{DataDirMigration, Storage};
 
@@ -65,7 +65,9 @@ fn resolve_dark_mode(theme: &str) -> bool {
 }
 
 fn window_handle_of(window: &tauri::WebviewWindow) -> Option<ForegroundHandle> {
-    platform::window_handle(window)
+    // Interface v1.1: the handle helper is a `PanelPlacement` method, paired
+    // with `foreground()`, instead of a mod-level free function.
+    Platform.placement().window_handle(window)
 }
 
 pub(crate) fn show_panel_internal(app: &AppHandle, captured_fg: Option<ForegroundHandle>) {
@@ -219,7 +221,8 @@ fn paste_item(
             pasted: false,
             copied: true,
             message: Some("已写入剪贴板（自动粘贴已关闭）".to_string()),
-            reason: None,
+            // Contract v1.1: `pasted == false` always carries a reason.
+            reason: Some(PasteReason::AutoPasteDisabled),
         });
     }
 
@@ -546,9 +549,6 @@ pub fn run() {
             // show the panel and exits before any UI (tray/panel) is created.
             Platform.single_instance().attach(app);
 
-            // Record the persisted shortcut before the listener thread starts.
-            let _ = Platform.hotkey().set_shortcut(&initial_hotkey);
-
             // Capture current clipboard item on startup if available
             if let Ok(Some(initial_item)) =
                 Platform.clipboard().read_current(setup_storage.icons_dir())
@@ -630,6 +630,10 @@ pub fn run() {
                     paused: setup_paused,
                     ignored_apps: setup_ignored,
                     icons_dir: setup_storage.icons_dir().to_path_buf(),
+                    // Contract v1.1: the persisted shortcut travels with the
+                    // context instead of relying on `set_shortcut()` running
+                    // first. `set_shortcut` stays legal before and after start.
+                    initial_shortcut: Some(initial_hotkey.clone()),
                     on_event: Box::new(move |event| match event {
                         MonitorEvent::NewItem(new_item) => {
                             let state = listener_app.state::<AppState>();

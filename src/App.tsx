@@ -17,7 +17,13 @@ import {
 } from "./api/tauri";
 import { ClipboardCard } from "./components/ClipboardCard";
 import { HeaderBar } from "./components/HeaderBar";
-import { DEFAULT_SETTINGS, type AppSettings, type ClipboardItem, type FilterScope } from "./types";
+import {
+  DEFAULT_SETTINGS,
+  pasteReasonHint,
+  type AppSettings,
+  type ClipboardItem,
+  type FilterScope,
+} from "./types";
 
 function playCopyTick() {
   try {
@@ -197,6 +203,8 @@ export const App: React.FC = () => {
         const res = await pasteItem(id, plainText);
         if (res.message) {
           showNotice(res.message);
+        } else if (res.reason) {
+          showNotice(pasteReasonHint(res.reason));
         }
       } catch (err) {
         showNotice(`粘贴失败：${String(err)}`);

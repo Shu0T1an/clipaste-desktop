@@ -69,6 +69,13 @@ jobs:
       - name: Build frontend (tsc + vite)
         run: npm run build
 
+      - name: Run Rust tests (platform skeleton acceptance)
+        # Contract v1.1 item 12 evidence: on Linux the skeleton tests assert that
+        # ClipboardWatch::start returns ErrorCode::Unsupported (no panic) and that
+        # paste_to_focus degrades to {pasted:false, copied:true, reason:unsupported}.
+        if: matrix.platform == 'linux'
+        run: cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
+
       - name: Build Tauri bundle
         # The Rust backend is still Win32-only (clipboard listener, SendInput paste,
         # Acrylic, registry autostart), so the Linux leg is allowed to fail until the

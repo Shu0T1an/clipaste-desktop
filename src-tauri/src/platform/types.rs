@@ -1,9 +1,13 @@
 //! Platform-agnostic value types shared by every platform implementation.
 //!
 //! These are the public shapes of the M0 interface contract
-//! (`platform-interface-contract-v1.md` §2): the upper layers (commands,
+//! (`platform-interface-contract-v1.md`, v1.1) §2: the upper layers (commands,
 //! listeners, storage) only ever touch these types, never a Win32/macOS/X11
 //! symbol.
+//!
+//! v1.1 delta (product ruling): `PasteReason` gained `AutoPasteDisabled`, and
+//! `WatchContext` gained `initial_shortcut` so that `watch().start()` no longer
+//! depends on `set_shortcut()` being called first.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -127,6 +131,14 @@ pub struct WatchContext {
     /// Platform-agnostic ignore keys (exe path / bundle id / executable name).
     pub ignored_apps: Arc<RwLock<HashSet<String>>>,
     pub icons_dir: PathBuf,
+    /// Shortcut to register when the watcher starts (v1.1).
+    ///
+    /// `Some(shortcut)` = register exactly this (unparseable/conflicting values
+    /// fall back to the platform default, and the fallback is logged).
+    /// `None` = do not pre-register; use the persisted/platform default value.
+    /// Either way `HotkeyHost::current_shortcut()` afterwards reports the value
+    /// that is really registered, never `None`.
+    pub initial_shortcut: Option<String>,
     pub on_event: Box<dyn Fn(MonitorEvent) + Send + Sync + 'static>,
 }
 
@@ -154,6 +166,10 @@ pub enum PasteReason {
     ModifiersHeld,
     /// Writing the clipboard itself failed.
     WriteFailed,
+    /// The app decided not to paste (auto-paste disabled) while the content is
+    /// already on the clipboard. v1.1 addition so that `pasted = false` always
+    /// carries a reason, per contract §2.
+    AutoPasteDisabled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +321,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&PasteReason::Unsupported).unwrap(),
             r#""unsupported""#
+        );
+        assert_eq!(
+            serde_json::to_string(&PasteReason::AutoPasteDisabled).unwrap(),
+            r#""autoPasteDisabled""#
         );
 
         // Existing keys stay untouched; `reason` only appears when it is set.

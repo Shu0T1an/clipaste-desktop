@@ -1,7 +1,11 @@
-//! The nine M0 platform traits (`platform-interface-contract-v1.md` §3).
+//! The nine M0 platform traits (`platform-interface-contract-v1.md`, v1.1 §3).
 //!
 //! Semantics and return types are frozen by the contract. Implementations live
 //! in `platform/{windows,macos,linux}`.
+//!
+//! v1.1 delta: `PanelPlacement` gained `window_handle()`, which pairs with
+//! `foreground()` so the app layer can compare handles without a mod-level
+//! helper (no `0`/`isize` sentinels).
 
 use std::path::Path;
 
@@ -73,9 +77,12 @@ pub trait PanelPlacement {
     fn panel_rect(&self) -> PanelRect;
     fn show_panel(&self, window: &WebviewWindow, rect: PanelRect) -> PlatformResult<()>;
     fn hide_panel(&self, window: &WebviewWindow);
-    /// Foreground window before the panel was summoned; `None` when the panel
-    /// itself (or nothing) is in the foreground.
+    /// Raw foreground window handle, `None` only when the OS reports none
+    /// (v1.1: the platform answers a fact, the app layer decides validity).
     fn foreground(&self) -> Option<ForegroundHandle>;
+    /// Handle of a given window, used to identify our own panel and to parent
+    /// dialogs. `None` when the platform cannot expose a handle for it.
+    fn window_handle(&self, window: &WebviewWindow) -> Option<ForegroundHandle>;
 }
 
 /// Source application metadata, icons and executable picking.

@@ -53,9 +53,39 @@ static LISTENER_TID: AtomicU32 = AtomicU32::new(0);
 /// The shortcut that should be active (persisted setting), independent of
 /// whether the listener thread already exists.
 static DESIRED_HOTKEY: OnceLock<Mutex<String>> = OnceLock::new();
+/// The shortcut that is really registered on the listener thread (contract
+/// v1.1: `current_shortcut()` must report the effective value, including a
+/// fallback to `DEFAULT_HOTKEY`, never `None`).
+static EFFECTIVE_HOTKEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 fn desired_hotkey() -> &'static Mutex<String> {
     DESIRED_HOTKEY.get_or_init(|| Mutex::new(DEFAULT_HOTKEY.to_string()))
+}
+
+fn effective_hotkey() -> &'static Mutex<Option<String>> {
+    EFFECTIVE_HOTKEY.get_or_init(|| Mutex::new(None))
+}
+
+/// Decide which shortcut the listener thread has to register (contract v1.1).
+///
+/// `Some(parseable)` wins. Otherwise the persisted shortcut is used, and when
+/// that is unusable too the platform default is returned. The boolean says a
+/// fallback happened, so the caller can log it.
+fn pick_initial_shortcut(initial: Option<&str>, persisted: &str) -> (String, bool) {
+    let usable = |value: &str| parse_hotkey(value).is_ok();
+
+    if let Some(value) = initial.map(str::trim).filter(|value| !value.is_empty()) {
+        if usable(value) {
+            return (value.to_string(), false);
+        }
+        return (DEFAULT_HOTKEY.to_string(), true);
+    }
+
+    let persisted = persisted.trim();
+    if !persisted.is_empty() && usable(persisted) {
+        return (persisted.to_string(), false);
+    }
+    (DEFAULT_HOTKEY.to_string(), true)
 }
 static CURRENT_HOTKEY: OnceLock<Mutex<(HOT_KEY_MODIFIERS, u32)>> = OnceLock::new();
 static PENDING_REBIND_TX: OnceLock<Mutex<Option<mpsc::Sender<Result<(), String>>>>> =
@@ -188,9 +218,19 @@ pub fn rebind_global_hotkey(shortcut: &str) -> Result<(), String> {
         .unwrap_or_else(|_| Err("热键重绑定超时".to_string()))
 }
 
-/// Shortcut that is currently supposed to be active.
+/// The shortcut that is really registered, or the one the next `start` will
+/// register. Never `None` (contract v1.1): when the persisted setting was
+/// unusable the effective fallback (`DEFAULT_HOTKEY`) is reported instead.
 pub fn current_global_hotkey() -> Option<String> {
-    desired_hotkey().lock().ok().map(|guard| guard.clone())
+    if let Some(value) = effective_hotkey().lock().ok().and_then(|guard| guard.clone()) {
+        return Some(value);
+    }
+    Some(
+        desired_hotkey()
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| DEFAULT_HOTKEY.to_string()),
+    )
 }
 
 /// Set the global toggle shortcut.
@@ -211,8 +251,12 @@ pub fn set_global_hotkey(shortcut: &str) -> PlatformResult<()> {
 
     match rebind_global_hotkey(shortcut) {
         Ok(()) => {
+            let applied = shortcut.trim().to_string();
             if let Ok(mut guard) = desired_hotkey().lock() {
-                *guard = shortcut.trim().to_string();
+                *guard = applied.clone();
+            }
+            if let Ok(mut guard) = effective_hotkey().lock() {
+                *guard = Some(applied);
             }
             Ok(())
         }
@@ -244,11 +288,15 @@ pub fn stop_clipboard_and_hotkey_thread() {
 /// 1. `WM_CLIPBOARDUPDATE` (event-driven system clipboard monitoring)
 /// 2. `WM_HOTKEY` (global toggle shortcut)
 pub fn start_clipboard_and_hotkey_thread(ctx: WatchContext) -> Result<(), String> {
-    let initial_hotkey = desired_hotkey()
+    let persisted = desired_hotkey()
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_else(|_| DEFAULT_HOTKEY.to_string());
-
+    let (initial_hotkey, used_fallback) =
+        pick_initial_shortcut(ctx.initial_shortcut.as_deref(), &persisted);
+    if used_fallback {
+        eprintln!("[clipaste] 全局快捷键回退为默认值 {initial_hotkey}");
+    }
     let _ = LISTENER_CTX.set(ctx);
 
     let (init_mods, init_vk) =
@@ -299,12 +347,47 @@ pub fn start_clipboard_and_hotkey_thread(ctx: WatchContext) -> Result<(), String
             LISTENER_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
             let _ = AddClipboardFormatListener(hwnd);
 
-            let _ = RegisterHotKey(
+            if RegisterHotKey(
                 hwnd,
                 HOTKEY_TOGGLE_ID,
                 init_mods | MOD_NOREPEAT,
                 init_vk,
-            );
+            )
+            .is_ok()
+            {
+                if let Ok(mut guard) = effective_hotkey().lock() {
+                    *guard = Some(initial_hotkey.clone());
+                }
+            } else {
+                // Contract v1.1: always end up with a registered shortcut (or a
+                // logged hard failure), never with a silently dead hotkey.
+                eprintln!(
+                    "[clipaste] 注册全局快捷键 {initial_hotkey} 失败（可能被占用），回退默认 {DEFAULT_HOTKEY}"
+                );
+                let fallback_registered = match parse_hotkey(DEFAULT_HOTKEY) {
+                    Ok((mods, vk)) => {
+                        let ok = RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, mods | MOD_NOREPEAT, vk)
+                            .is_ok();
+                        if ok {
+                            if let Some(cur) = CURRENT_HOTKEY.get() {
+                                if let Ok(mut guard) = cur.lock() {
+                                    *guard = (mods, vk);
+                                }
+                            }
+                        }
+                        ok
+                    }
+                    Err(_) => false,
+                };
+                if !fallback_registered {
+                    eprintln!(
+                        "[clipaste] 默认全局快捷键 {DEFAULT_HOTKEY} 也无法注册（可能被占用），本机将没有可用的呼出快捷键"
+                    );
+                }
+                if let Ok(mut guard) = effective_hotkey().lock() {
+                    *guard = Some(DEFAULT_HOTKEY.to_string());
+                }
+            }
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -864,6 +947,45 @@ mod tests {
 
         assert!(parse_hotkey("Win+V").is_err());
         assert!(parse_hotkey("V").is_err());
+    }
+
+    #[test]
+    fn initial_shortcut_resolution_always_yields_a_usable_value() {
+        // Explicit, parseable shortcut wins (WatchContext.initial_shortcut = Some).
+        assert_eq!(
+            pick_initial_shortcut(Some("Alt+Shift+V"), "Ctrl+Shift+V"),
+            ("Alt+Shift+V".to_string(), false)
+        );
+        // Explicit but unparseable -> logged fallback to the platform default.
+        assert_eq!(
+            pick_initial_shortcut(Some("Win+V"), "Win+V"),
+            (DEFAULT_HOTKEY.to_string(), true)
+        );
+        assert_eq!(
+            pick_initial_shortcut(Some("  "), "Ctrl+Alt+P"),
+            ("Ctrl+Alt+P".to_string(), false)
+        );
+        // None -> persisted setting when usable.
+        assert_eq!(
+            pick_initial_shortcut(None, "Ctrl+Alt+P"),
+            ("Ctrl+Alt+P".to_string(), false)
+        );
+        // None + unusable persisted setting -> default.
+        assert_eq!(
+            pick_initial_shortcut(None, "V"),
+            (DEFAULT_HOTKEY.to_string(), true)
+        );
+        assert_eq!(
+            pick_initial_shortcut(None, ""),
+            (DEFAULT_HOTKEY.to_string(), true)
+        );
+    }
+
+    #[test]
+    fn current_shortcut_never_returns_none() {
+        // Contract v1.1: even before the listener thread runs (or after a
+        // fallback) the effective value is reported, never None.
+        assert!(current_global_hotkey().is_some());
     }
 
     #[test]

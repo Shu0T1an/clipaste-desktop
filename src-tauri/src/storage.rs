@@ -243,7 +243,7 @@ impl Storage {
     pub fn open_default() -> Result<Self, String> {
         // Per-OS base directory (`%LOCALAPPDATA%` on Windows) lives in the
         // platform layer; the Windows location is unchanged by M0.
-        Self::open_with_base(crate::platform::data_base_dir())
+        Self::open_with_base(crate::platform::data_dir())
     }
 
     /// Resolve + migrate the data directory, then open SQLite (in that order).

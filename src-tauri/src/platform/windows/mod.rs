@@ -1,7 +1,10 @@
-//! Windows implementation of the platform layer.
+//! Windows implementation of the platform layer (interface contract v1.1).
 //!
 //! Every trait method is a thin adapter over the existing Win32 code (kept in
 //! the sibling modules) so that Windows behaviour is byte-for-byte unchanged.
+//! v1.1: `window_handle()` moved into `PanelPlacement`, `data_dir()` renamed,
+//! `initial_shortcut` handled by `ClipboardWatch::start` with a logged
+//! fallback to the default shortcut.
 
 mod app_icon;
 mod clipboard;
@@ -35,7 +38,11 @@ fn internal_error(message: impl Into<String>) -> PlatformError {
 }
 
 /// Directory the per-user data lives under (`%LOCALAPPDATA%`, temp dir fallback).
-pub fn data_base_dir() -> PathBuf {
+///
+/// v1.1 name: contract §1 reserves `data_dir()` as the single data-directory
+/// entry point. Windows keeps resolving the same `%LOCALAPPDATA%` base as
+/// before; the `Clipaste` sub-directory and its migration stay in storage.rs.
+pub fn data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir())
@@ -47,7 +54,7 @@ pub fn migrate_legacy_autostart(enabled: bool) -> PlatformResult<()> {
 }
 
 /// Opaque handle for a Tauri window (used for the panel and dialog ownership).
-pub fn window_handle(window: &WebviewWindow) -> Option<ForegroundHandle> {
+fn window_handle(window: &WebviewWindow) -> Option<ForegroundHandle> {
     window
         .hwnd()
         .ok()
@@ -198,6 +205,10 @@ impl Appearance for AppearanceImpl {
 }
 
 impl PanelPlacement for PlacementImpl {
+    fn window_handle(&self, window: &WebviewWindow) -> Option<ForegroundHandle> {
+        window_handle(window)
+    }
+
     fn panel_rect(&self) -> PanelRect {
         window_pos::compute_horizontal_panel_rect()
     }

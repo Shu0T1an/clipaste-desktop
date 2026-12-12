@@ -107,13 +107,48 @@ export type PasteReason =
   | "elevatedTarget"
   | "targetGone"
   | "modifiersHeld"
-  | "writeFailed";
+  | "writeFailed"
+  | "autoPasteDisabled";
 
 export interface PasteResult {
   pasted: boolean;
   copied: boolean;
   message: string | null;
   reason?: PasteReason | null;
+}
+
+/**
+ * Short hint for a paste failure reason.
+ *
+ * Contract v1.1 adds `autoPasteDisabled`; the `default` branch keeps a future
+ * backend value from breaking the UI, which is why this is a switch instead of
+ * a lookup table.
+ */
+export function pasteReasonHint(reason: PasteReason | null | undefined): string {
+  switch (reason) {
+    case "unsupported":
+      return "当前平台不支持自动粘贴，请手动粘贴";
+    case "permissionDenied":
+      return "请在系统设置中授予辅助功能权限";
+    case "secureInput":
+      return "系统处于安全输入状态，请手动粘贴";
+    case "elevatedTarget":
+      return "目标窗口权限更高，请手动粘贴";
+    case "targetGone":
+      return "原窗口已关闭，请手动粘贴";
+    case "modifiersHeld":
+      return "请松开修饰键后重试";
+    case "writeFailed":
+      return "写入剪贴板失败";
+    case "autoPasteDisabled":
+      return "自动粘贴已关闭，内容已在剪贴板";
+    case null:
+    case undefined:
+      return "";
+    default:
+      // A newer backend may report a reason this build does not know yet.
+      return "";
+  }
 }
 
 /**
