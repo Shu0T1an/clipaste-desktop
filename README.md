@@ -71,6 +71,10 @@
 src-tauri\target\release\clipaste-desktop.exe
 ```
 
+### 开发与测试（仅测试钩子）
+
+- `CLIPASTE_COPY_HINT_MS=10000`：仅用于手工验证「已复制，请按 Ctrl+V」提示条的宽限时长（默认 **900ms**，非法值/未设置仍走 900ms；日志会打 `hint grace = 10000ms (env CLIPASTE_COPY_HINT_MS)` 或 `hint grace = 900ms (default)`）。发布版本不需要设置它。
+
 ### 本地开发模式
 ```powershell
 npm install

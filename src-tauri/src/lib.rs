@@ -71,7 +71,29 @@ fn hotkey_unavailable_message(tried: &[String]) -> String {
 }
 
 /// How long the "copied, press Ctrl+V" hint keeps the panel visible (v1.2 V-F1).
+/// The default path must stay exactly this value: the test hook below may only
+/// *stretch* the grace window, never replace it.
 const COPY_HINT_DURATION_MS: i64 = 900;
+
+/// 仅用于手工测试：覆盖提示条宽限时长（正常运行时不要设置）。
+const COPY_HINT_ENV: &str = "CLIPASTE_COPY_HINT_MS";
+
+/// Parse the test-only override. Invalid / missing values keep the product
+/// default, so `CLIPASTE_COPY_HINT_MS` can never change the normal path.
+fn parse_copy_hint_ms(raw: Option<&str>) -> (i64, bool) {
+    match raw.map(str::trim) {
+        Some(value) => match value.parse::<i64>() {
+            Ok(ms) if ms > 0 => (ms, true),
+            _ => (COPY_HINT_DURATION_MS, false),
+        },
+        None => (COPY_HINT_DURATION_MS, false),
+    }
+}
+
+/// 仅用于手工测试：`CLIPASTE_COPY_HINT_MS`（合法正整数）拉长宽限时长。
+fn copy_hint_duration_ms() -> (i64, bool) {
+    parse_copy_hint_ms(std::env::var(COPY_HINT_ENV).ok().as_deref())
+}
 
 /// Hint text of the auto-paste-disabled flow, per platform key symbol.
 fn copy_hint_text() -> &'static str {
@@ -96,9 +118,9 @@ fn clear_copy_hint(state: &AppState) {
 
 /// Start the grace window *before* the focus is handed to the target window, so
 /// the panel's own `Focused(false)` auto-hide stands down for the duration.
-fn begin_copy_hint_grace(state: &AppState) -> u64 {
+fn begin_copy_hint_grace(state: &AppState, grace_ms: i64) -> u64 {
     let token = state.hint_token.fetch_add(1, Ordering::SeqCst) + 1;
-    let until = Utc::now().timestamp_millis() + COPY_HINT_DURATION_MS;
+    let until = Utc::now().timestamp_millis() + grace_ms;
     state.hint_until_ms.store(until, Ordering::SeqCst);
     token
 }
@@ -106,12 +128,12 @@ fn begin_copy_hint_grace(state: &AppState) -> u64 {
 /// v1.2 V-F1: keep the panel visible for `COPY_HINT_DURATION_MS` while the
 /// target app owns the keyboard. Any real key press, a click (which focuses the
 /// panel) or a re-summon hides it immediately; the timer is only a safety net.
-fn publish_copy_hint(app: &AppHandle, state: &AppState, token: u64) {
+fn publish_copy_hint(app: &AppHandle, state: &AppState, token: u64, grace_ms: i64) {
     let _ = app.emit(
         "panel:copy-hint",
         serde_json::json!({
             "text": copy_hint_text(),
-            "durationMs": COPY_HINT_DURATION_MS,
+            "durationMs": grace_ms,
         }),
     );
 
@@ -141,9 +163,7 @@ fn publish_copy_hint(app: &AppHandle, state: &AppState, token: u64) {
     std::thread::Builder::new()
         .name("clipaste-copy-hint".to_string())
         .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(
-                COPY_HINT_DURATION_MS as u64,
-            ));
+            std::thread::sleep(std::time::Duration::from_millis(grace_ms as u64));
             if timer_token.load(Ordering::SeqCst) != token {
                 return;
             }
@@ -367,10 +387,19 @@ fn paste_item(
         // target app, keep the panel visible for 900ms and show the copy hint.
         // Falls back to the old immediate hide when there is no target window
         // to give the focus to (nothing could receive the user's Ctrl+V).
+        let (grace_ms, grace_from_env) = copy_hint_duration_ms();
+        eprintln!(
+            "[clipaste] hint grace = {grace_ms}ms ({})",
+            if grace_from_env {
+                "env CLIPASTE_COPY_HINT_MS"
+            } else {
+                "default"
+            }
+        );
         let grace_state = app.state::<AppState>();
-        let hint_token = begin_copy_hint_grace(&grace_state);
+        let hint_token = begin_copy_hint_grace(&grace_state, grace_ms);
         if platform::restore_focus(target) {
-            publish_copy_hint(&app, &grace_state, hint_token);
+            publish_copy_hint(&app, &grace_state, hint_token, grace_ms);
         } else {
             eprintln!("[clipaste] 无法把焦点交还目标窗口，复制提示改为直接隐藏面板");
             clear_copy_hint(&grace_state);
@@ -1044,8 +1073,15 @@ mod tests {
     }
 
     #[test]
-    fn copy_hint_window_is_900ms() {
+    fn copy_hint_window_is_900ms_and_the_test_hook_cannot_change_the_default() {
         assert_eq!(COPY_HINT_DURATION_MS, 900);
+        assert_eq!(parse_copy_hint_ms(None), (900, false));
+        assert_eq!(parse_copy_hint_ms(Some("   ")), (900, false));
+        assert_eq!(parse_copy_hint_ms(Some("abc")), (900, false));
+        assert_eq!(parse_copy_hint_ms(Some("0")), (900, false));
+        assert_eq!(parse_copy_hint_ms(Some("-5")), (900, false));
+        assert_eq!(parse_copy_hint_ms(Some("3000")), (3000, true));
+        assert_eq!(parse_copy_hint_ms(Some(" 10000 ")), (10000, true));
     }
 
     #[test]
