@@ -1,9 +1,8 @@
-use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -17,6 +16,7 @@ use windows::Win32::System::DataExchange::{
     RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
@@ -28,20 +28,35 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    PostMessageW, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
+    PostMessageW, PostThreadMessageW, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_QUIT, WNDCLASSW,
 };
 
 use crate::classifier::{classify_text, compute_hash, make_text_preview};
 use crate::models::{ClipboardItem, ContentType, NewClipboardItem};
-use crate::platform::app_icon::extract_source_app_info;
+use crate::platform::types::{
+    ErrorCode, ForegroundHandle, MonitorEvent, PlatformError, PlatformResult, WatchContext,
+};
+
+use super::app_icon::extract_source_app_info;
 
 const HOTKEY_TOGGLE_ID: i32 = 1;
 const WM_APP_REBIND_HOTKEY: u32 = WM_APP + 1;
 
+/// Shortcut used when the persisted setting is missing or unparseable.
+const DEFAULT_HOTKEY: &str = "Ctrl+Shift+V";
+
 static LAST_SELF_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
 static LAST_PROCESSED_SEQ: AtomicU32 = AtomicU32::new(0);
 static LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
+static LISTENER_TID: AtomicU32 = AtomicU32::new(0);
+/// The shortcut that should be active (persisted setting), independent of
+/// whether the listener thread already exists.
+static DESIRED_HOTKEY: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn desired_hotkey() -> &'static Mutex<String> {
+    DESIRED_HOTKEY.get_or_init(|| Mutex::new(DEFAULT_HOTKEY.to_string()))
+}
 static CURRENT_HOTKEY: OnceLock<Mutex<(HOT_KEY_MODIFIERS, u32)>> = OnceLock::new();
 static PENDING_REBIND_TX: OnceLock<Mutex<Option<mpsc::Sender<Result<(), String>>>>> =
     OnceLock::new();
@@ -71,19 +86,7 @@ fn fmt_can_include_history() -> u32 {
         .get_or_init(|| unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) })
 }
 
-pub enum MonitorEvent {
-    NewItem(NewClipboardItem),
-    HotkeyPressed { foreground_hwnd: isize },
-}
-
-struct ListenerContext {
-    paused: Arc<AtomicBool>,
-    ignored_exes: Arc<RwLock<HashSet<String>>>,
-    icons_dir: std::path::PathBuf,
-    callback: Box<dyn Fn(MonitorEvent) + Send + Sync>,
-}
-
-static LISTENER_CTX: OnceLock<ListenerContext> = OnceLock::new();
+static LISTENER_CTX: OnceLock<WatchContext> = OnceLock::new();
 
 /// Parse a human shortcut like `"Ctrl+Shift+V"` into `(HOT_KEY_MODIFIERS, vk)`.
 pub fn parse_hotkey(shortcut: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
@@ -185,22 +188,68 @@ pub fn rebind_global_hotkey(shortcut: &str) -> Result<(), String> {
         .unwrap_or_else(|_| Err("热键重绑定超时".to_string()))
 }
 
+/// Shortcut that is currently supposed to be active.
+pub fn current_global_hotkey() -> Option<String> {
+    desired_hotkey().lock().ok().map(|guard| guard.clone())
+}
+
+/// Set the global toggle shortcut.
+///
+/// Before the listener thread exists this only records the desired shortcut
+/// (`start_clipboard_and_hotkey_thread` applies it); afterwards it rebinds live
+/// and rolls back to the previous working hotkey on conflict.
+pub fn set_global_hotkey(shortcut: &str) -> PlatformResult<()> {
+    parse_hotkey(shortcut).map_err(PlatformError::internal)?;
+
+    let hwnd_raw = LISTENER_HWND.load(Ordering::SeqCst);
+    if hwnd_raw == 0 {
+        if let Ok(mut guard) = desired_hotkey().lock() {
+            *guard = shortcut.trim().to_string();
+        }
+        return Ok(());
+    }
+
+    match rebind_global_hotkey(shortcut) {
+        Ok(()) => {
+            if let Ok(mut guard) = desired_hotkey().lock() {
+                *guard = shortcut.trim().to_string();
+            }
+            Ok(())
+        }
+        Err(message) => {
+            let code = if message.contains("占用") {
+                ErrorCode::Busy
+            } else {
+                ErrorCode::Internal
+            };
+            Err(PlatformError::new(code, message))
+        }
+    }
+}
+
+/// Whether the message-only listener window (and therefore the hotkey) is live.
+pub fn listener_is_running() -> bool {
+    LISTENER_HWND.load(Ordering::SeqCst) != 0
+}
+
+/// Ask the listener thread to leave its message loop (idempotent).
+pub fn stop_clipboard_and_hotkey_thread() {
+    let tid = LISTENER_TID.load(Ordering::SeqCst);
+    if tid != 0 {
+        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// Start the dedicated Win32 message-only window thread that listens to:
 /// 1. `WM_CLIPBOARDUPDATE` (event-driven system clipboard monitoring)
 /// 2. `WM_HOTKEY` (global toggle shortcut)
-pub fn start_clipboard_and_hotkey_thread(
-    paused: Arc<AtomicBool>,
-    ignored_exes: Arc<RwLock<HashSet<String>>>,
-    initial_hotkey: String,
-    icons_dir: std::path::PathBuf,
-    on_event: impl Fn(MonitorEvent) + Send + Sync + 'static,
-) -> Result<(), String> {
-    let _ = LISTENER_CTX.set(ListenerContext {
-        paused,
-        ignored_exes,
-        icons_dir,
-        callback: Box::new(on_event),
-    });
+pub fn start_clipboard_and_hotkey_thread(ctx: WatchContext) -> Result<(), String> {
+    let initial_hotkey = desired_hotkey()
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_else(|_| DEFAULT_HOTKEY.to_string());
+
+    let _ = LISTENER_CTX.set(ctx);
 
     let (init_mods, init_vk) =
         parse_hotkey(&initial_hotkey).unwrap_or((MOD_CONTROL | MOD_SHIFT, b'V' as u32));
@@ -212,6 +261,7 @@ pub fn start_clipboard_and_hotkey_thread(
     thread::Builder::new()
         .name("clipaste-win32-monitor".to_string())
         .spawn(move || unsafe {
+            LISTENER_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let hinstance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
             let class_name = w!("ClipasteMessageWindow");
@@ -239,7 +289,11 @@ pub fn start_clipboard_and_hotkey_thread(
                 None,
             ) {
                 Ok(h) => h,
-                Err(_) => return,
+                Err(_) => {
+                    LISTENER_TID.store(0, Ordering::SeqCst);
+                    CoUninitialize();
+                    return;
+                }
             };
 
             LISTENER_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -261,6 +315,7 @@ pub fn start_clipboard_and_hotkey_thread(
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
             let _ = RemoveClipboardFormatListener(hwnd);
             LISTENER_HWND.store(0, Ordering::SeqCst);
+            LISTENER_TID.store(0, Ordering::SeqCst);
             CoUninitialize();
         })
         .map_err(|e| format!("spawn clipboard thread: {e}"))?;
@@ -282,10 +337,13 @@ unsafe extern "system" fn message_wnd_proc(
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
                 let fg = GetForegroundWindow().0 as isize;
+                let foreground = if fg == 0 {
+                    None
+                } else {
+                    Some(ForegroundHandle(fg))
+                };
                 if let Some(ctx) = LISTENER_CTX.get() {
-                    (ctx.callback)(MonitorEvent::HotkeyPressed {
-                        foreground_hwnd: fg,
-                    });
+                    (ctx.on_event)(MonitorEvent::HotkeyPressed { foreground });
                 }
             }
             LRESULT(0)
@@ -359,7 +417,7 @@ fn handle_clipboard_update() {
         match read_current_clipboard(&ctx.icons_dir) {
             Ok(Some(item)) => {
                 LAST_PROCESSED_SEQ.store(seq, Ordering::SeqCst);
-                (ctx.callback)(MonitorEvent::NewItem(item));
+                (ctx.on_event)(MonitorEvent::NewItem(item));
                 return;
             }
             Ok(None) => {
@@ -445,8 +503,8 @@ unsafe fn read_clipboard_locked(icons_dir: &Path) -> Result<Option<NewClipboardI
     let source_info = extract_source_app_info(source_hwnd, icons_dir);
 
     // 2.5 Check user-configured Ignored Apps list
-    if let (Some(exe), Some(ctx)) = (source_info.exe_path.as_deref(), LISTENER_CTX.get()) {
-        if let Ok(ignored) = ctx.ignored_exes.read() {
+    if let (Some(exe), Some(ctx)) = (source_info.app_id.as_deref(), LISTENER_CTX.get()) {
+        if let Ok(ignored) = ctx.ignored_apps.read() {
             if !ignored.is_empty() {
                 let exe_lower = exe.to_ascii_lowercase();
                 let name_lower = Path::new(&exe_lower)
@@ -482,7 +540,7 @@ unsafe fn read_clipboard_locked(icons_dir: &Path) -> Result<Option<NewClipboardI
                     image_height: None,
                     file_paths: paths,
                     source_app_name: source_info.app_name,
-                    source_exe_path: source_info.exe_path,
+                    source_exe_path: source_info.app_id,
                     source_icon_file: source_info.icon_file,
                     dominant_color_hex: source_info.dominant_color_hex,
                 }));
@@ -503,7 +561,7 @@ unsafe fn read_clipboard_locked(icons_dir: &Path) -> Result<Option<NewClipboardI
             image_height: Some(height),
             file_paths: vec![],
             source_app_name: source_info.app_name,
-            source_exe_path: source_info.exe_path,
+            source_exe_path: source_info.app_id,
             source_icon_file: source_info.icon_file,
             dominant_color_hex: source_info.dominant_color_hex,
         }));
@@ -526,7 +584,7 @@ unsafe fn read_clipboard_locked(icons_dir: &Path) -> Result<Option<NewClipboardI
                     image_height: None,
                     file_paths: vec![],
                     source_app_name: source_info.app_name,
-                    source_exe_path: source_info.exe_path,
+                    source_exe_path: source_info.app_id,
                     source_icon_file: source_info.icon_file,
                     dominant_color_hex: source_info.dominant_color_hex,
                 }));

@@ -125,6 +125,32 @@ pub fn migrate_legacy_launch_at_login(enabled: bool) -> Result<(), String> {
     res
 }
 
+/// Read whether this build's autostart value currently exists in `HKCU\...\Run`,
+/// i.e. the real Windows state rather than the persisted setting.
+pub fn is_launch_at_login_enabled() -> bool {
+    let Ok(hkey) = open_run_key(KEY_QUERY_VALUE) else {
+        return false;
+    };
+    let name = wide(AUTOSTART_VALUE);
+    let mut reg_type = REG_SZ;
+    let mut size: u32 = 0;
+    let exists = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut size),
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    exists
+}
+
 pub fn open_directory_in_explorer(path: &Path) -> Result<(), String> {
     Command::new("explorer.exe")
         .arg(path)

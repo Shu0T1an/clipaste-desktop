@@ -96,10 +96,49 @@ export interface StorageStats {
   dataDirNotice?: DataDirNotice | null;
 }
 
+/**
+ * Why an automatic paste did not happen (M0 platform contract).
+ * Only ever present when `pasted === false`.
+ */
+export type PasteReason =
+  | "unsupported"
+  | "permissionDenied"
+  | "secureInput"
+  | "elevatedTarget"
+  | "targetGone"
+  | "modifiersHeld"
+  | "writeFailed";
+
 export interface PasteResult {
   pasted: boolean;
   copied: boolean;
   message: string | null;
+  reason?: PasteReason | null;
+}
+
+/**
+ * How well the current platform supports one capability. `kind` is always
+ * present so the UI can explain why something is unavailable instead of
+ * failing silently.
+ */
+export type PlatformSupport =
+  | { kind: "full" }
+  | { kind: "approx"; note: string }
+  | { kind: "needsPermission"; note: string; requestHint: string }
+  | { kind: "none"; note: string };
+
+/** Mirrors Rust `CapabilitySet` from `get_platform_capabilities()`. */
+export interface PlatformCapabilities {
+  clipboardWatch: PlatformSupport;
+  imageTypes: PlatformSupport;
+  fileTypes: PlatformSupport;
+  autoPaste: PlatformSupport;
+  hotkey: PlatformSupport;
+  autostart: PlatformSupport;
+  material: PlatformSupport;
+  singleInstance: PlatformSupport;
+  sourceApp: PlatformSupport;
+  panelAnchor: PlatformSupport;
 }
 
 export const ACCENT_PRESETS: ReadonlyArray<{ name: string; hex: string }> = [

@@ -11,12 +11,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::models::PasteResult;
+use crate::platform::types::PasteReason;
 
 fn is_key_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-fn wait_for_modifiers_released(timeout: Duration) {
+/// Wait until the user released Alt/Shift/Ctrl. Returns `true` when they were
+/// released before the timeout expired (the injection still proceeds either
+/// way, exactly as before).
+fn wait_for_modifiers_released(timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
         let held = is_key_down(VK_MENU)
@@ -27,10 +31,11 @@ fn wait_for_modifiers_released(timeout: Duration) {
             || is_key_down(VK_RSHIFT)
             || is_key_down(VK_CONTROL);
         if !held {
-            break;
+            return true;
         }
         thread::sleep(Duration::from_millis(12));
     }
+    false
 }
 
 fn send_ctrl_v() -> bool {
@@ -95,6 +100,7 @@ pub fn hide_restore_and_paste(panel_hwnd_raw: isize, target_hwnd_raw: isize) -> 
                 pasted: false,
                 copied: true,
                 message: Some("已复制，请手动 Ctrl+V 粘贴".to_string()),
+                reason: Some(PasteReason::TargetGone),
             };
         }
 
@@ -117,11 +123,12 @@ pub fn hide_restore_and_paste(panel_hwnd_raw: isize, target_hwnd_raw: isize) -> 
                 pasted: false,
                 copied: true,
                 message: Some("已复制（目标窗口受权限保护），请手动 Ctrl+V".to_string()),
+                reason: Some(PasteReason::ElevatedTarget),
             };
         }
 
         // Avoid sending Alt+Ctrl+V or Shift+Ctrl+V while user is releasing shortcut keys
-        wait_for_modifiers_released(Duration::from_millis(260));
+        let modifiers_released = wait_for_modifiers_released(Duration::from_millis(260));
         thread::sleep(Duration::from_millis(20));
 
         // Final safety check before injecting keystrokes
@@ -130,6 +137,11 @@ pub fn hide_restore_and_paste(panel_hwnd_raw: isize, target_hwnd_raw: isize) -> 
                 pasted: false,
                 copied: true,
                 message: Some("已复制，请手动 Ctrl+V 粘贴".to_string()),
+                reason: Some(if modifiers_released {
+                    PasteReason::TargetGone
+                } else {
+                    PasteReason::ModifiersHeld
+                }),
             };
         }
 
@@ -138,12 +150,14 @@ pub fn hide_restore_and_paste(panel_hwnd_raw: isize, target_hwnd_raw: isize) -> 
                 pasted: true,
                 copied: true,
                 message: None,
+                reason: None,
             }
         } else {
             PasteResult {
                 pasted: false,
                 copied: true,
                 message: Some("已复制，自动粘贴被系统拦截，请手动 Ctrl+V".to_string()),
+                reason: Some(PasteReason::ElevatedTarget),
             }
         }
     }

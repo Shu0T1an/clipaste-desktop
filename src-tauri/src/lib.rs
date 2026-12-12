@@ -14,27 +14,15 @@ use chrono::Utc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
-use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
-    INFINITE,
-};
 
 use crate::models::{
     AppSettings, ClipboardItem, IgnoredApp, PasteResult, QueryParams, StorageStats,
 };
-use crate::platform::clipboard::{
-    capture_if_changed, read_current_clipboard, rebind_global_hotkey,
-    start_clipboard_and_hotkey_thread, write_item_to_clipboard, MonitorEvent,
+use crate::platform::{
+    Appearance, Autostart, CapabilitySet, ClipboardIo, ClipboardWatch, ForegroundHandle,
+    HotkeyHost, MonitorEvent, PanelPlacement, Paster, Platform, SingleInstance, SourceApp,
+    WatchContext,
 };
-use crate::platform::paste::hide_restore_and_paste;
-use crate::platform::system::{
-    is_windows_dark_theme, migrate_legacy_launch_at_login, open_directory_in_explorer,
-    pick_executable_dialog, set_launch_at_login,
-};
-use crate::platform::vibrancy::apply_acrylic;
-use crate::platform::window_pos::{get_foreground_hwnd_raw, hide_panel_hwnd, show_bottom_panel};
 use crate::storage::{DataDirMigration, Storage};
 
 pub struct AppState {
@@ -46,8 +34,10 @@ pub struct AppState {
     pub tray_icon: Mutex<Option<TrayIcon>>,
     pub panel_visible: Arc<AtomicBool>,
     pub last_shown_ms: Arc<AtomicI64>,
-    pub previous_hwnd: Arc<AtomicIsize>,
-    pub panel_hwnd: Arc<AtomicIsize>,
+    /// Opaque handle of the window that had focus before the panel was shown.
+    pub previous_handle: Arc<AtomicIsize>,
+    /// Opaque handle of our own panel window (0 until it is first shown).
+    pub panel_handle: Arc<AtomicIsize>,
 }
 
 fn build_ignored_set(apps: &[IgnoredApp]) -> HashSet<String> {
@@ -66,67 +56,33 @@ fn build_ignored_set(apps: &[IgnoredApp]) -> HashSet<String> {
     set
 }
 
-fn ensure_single_instance_or_activate() -> bool {
-    unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\ClipasteSingleInstanceMutex"));
-        if handle.is_err() {
-            return true;
-        }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(evt) = OpenEventW(
-                EVENT_MODIFY_STATE,
-                false,
-                w!("Local\\ClipasteActivateEvent"),
-            ) {
-                let _ = SetEvent(evt);
-            }
-            return false;
-        }
-        true
-    }
-}
-
-fn spawn_activate_watcher(app: AppHandle) {
-    std::thread::Builder::new()
-        .name("clipaste-activate-watcher".to_string())
-        .spawn(move || unsafe {
-            let Ok(evt) = CreateEventW(None, false, false, w!("Local\\ClipasteActivateEvent"))
-            else {
-                return;
-            };
-            loop {
-                if WaitForSingleObject(evt, INFINITE) == WAIT_OBJECT_0 {
-                    let handle = app.clone();
-                    let _ = app.run_on_main_thread(move || {
-                        show_panel_internal(&handle, None);
-                    });
-                } else {
-                    break;
-                }
-            }
-        })
-        .ok();
-}
-
 fn resolve_dark_mode(theme: &str) -> bool {
     match theme {
         "dark" => true,
         "light" => false,
-        _ => is_windows_dark_theme(),
+        _ => Platform.appearance().system_is_dark(),
     }
 }
 
-fn show_panel_internal(app: &AppHandle, captured_fg: Option<isize>) {
+fn window_handle_of(window: &tauri::WebviewWindow) -> Option<ForegroundHandle> {
+    platform::window_handle(window)
+}
+
+pub(crate) fn show_panel_internal(app: &AppHandle, captured_fg: Option<ForegroundHandle>) {
     let state = app.state::<AppState>();
-    let panel_raw = state.panel_hwnd.load(Ordering::SeqCst);
-    let fg = captured_fg.unwrap_or_else(get_foreground_hwnd_raw);
-    if fg != 0 && fg != panel_raw {
-        state.previous_hwnd.store(fg, Ordering::SeqCst);
+
+    // Remember which app should receive the paste target. The platform layer
+    // never reports our own panel as a valid foreground handle.
+    let panel_handle = state.panel_handle.load(Ordering::SeqCst);
+    if let Some(fg) = captured_fg.or_else(|| Platform.placement().foreground()) {
+        if fg.0 != 0 && fg.0 != panel_handle {
+            state.previous_handle.store(fg.0, Ordering::SeqCst);
+        }
     }
 
     // Catch up any missed clipboard change right before showing
     if !state.paused.load(Ordering::Relaxed) {
-        if let Some(new_item) = capture_if_changed(state.storage.icons_dir()) {
+        if let Some(new_item) = Platform.clipboard().capture_if_changed(state.storage.icons_dir()) {
             let (max_count, retention) = state
                 .settings
                 .lock()
@@ -143,22 +99,27 @@ fn show_panel_internal(app: &AppHandle, captured_fg: Option<isize>) {
     }
 
     if let Some(window) = app.get_webview_window("main") {
-        if let Ok(hwnd) = window.hwnd() {
-            let h = HWND(hwnd.0);
-            state.panel_hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
-            let is_dark = state
-                .settings
-                .lock()
-                .map(|s| resolve_dark_mode(&s.theme))
-                .unwrap_or(false);
-            let _ = window.show();
-            apply_acrylic(h, is_dark);
-            show_bottom_panel(h);
-            let _ = window.set_focus();
-            state.last_shown_ms.store(Utc::now().timestamp_millis(), Ordering::SeqCst);
-            state.panel_visible.store(true, Ordering::SeqCst);
-            let _ = window.emit("panel:shown", ());
+        if let Some(handle) = window_handle_of(&window) {
+            state.panel_handle.store(handle.0, Ordering::SeqCst);
         }
+        let is_dark = state
+            .settings
+            .lock()
+            .map(|s| resolve_dark_mode(&s.theme))
+            .unwrap_or(false);
+        let _ = window.show();
+        // Material failures must never prevent the panel from showing.
+        let _ = Platform
+            .appearance()
+            .apply_window_material(&window, is_dark);
+        let rect = Platform.placement().panel_rect();
+        let _ = Platform.placement().show_panel(&window, rect);
+        let _ = window.set_focus();
+        state
+            .last_shown_ms
+            .store(Utc::now().timestamp_millis(), Ordering::SeqCst);
+        state.panel_visible.store(true, Ordering::SeqCst);
+        let _ = window.emit("panel:shown", ());
     }
 }
 
@@ -169,15 +130,13 @@ fn hide_panel_internal(app: &AppHandle, force: bool) {
     }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
-        if let Ok(hwnd) = window.hwnd() {
-            hide_panel_hwnd(HWND(hwnd.0));
-        }
+        Platform.placement().hide_panel(&window);
         state.panel_visible.store(false, Ordering::SeqCst);
         let _ = window.emit("panel:hidden", ());
     }
 }
 
-fn toggle_panel_internal(app: &AppHandle, captured_fg: Option<isize>) {
+fn toggle_panel_internal(app: &AppHandle, captured_fg: Option<ForegroundHandle>) {
     let state = app.state::<AppState>();
     if state.panel_visible.load(Ordering::SeqCst) {
         hide_panel_internal(app, true);
@@ -232,15 +191,22 @@ fn paste_item(
         item.plain_text = Some(paths_text);
     }
 
-    write_item_to_clipboard(&item, state.storage.attachments_dir())?;
+    Platform
+        .clipboard()
+        .write_item(&item, state.storage.attachments_dir())
+        .map_err(|error| error.message)?;
     if move_to_top {
         if let Ok(Some(updated)) = state.storage.touch_item(&id) {
             let _ = app.emit("clipboard:updated", updated);
         }
     }
 
-    let panel_raw = state.panel_hwnd.load(Ordering::SeqCst);
-    let target_raw = state.previous_hwnd.load(Ordering::SeqCst);
+    let target = state.previous_handle.load(Ordering::SeqCst);
+    let target = if target == 0 {
+        None
+    } else {
+        Some(ForegroundHandle(target))
+    };
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
@@ -252,11 +218,11 @@ fn paste_item(
             pasted: false,
             copied: true,
             message: Some("已写入剪贴板（自动粘贴已关闭）".to_string()),
+            reason: None,
         });
     }
 
-    let result = hide_restore_and_paste(panel_raw, target_raw);
-    Ok(result)
+    Ok(Platform.paste().paste_to_focus(None, target))
 }
 
 #[tauri::command]
@@ -265,7 +231,10 @@ fn copy_item(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<b
         .storage
         .get_item(&id)?
         .ok_or_else(|| "记录不存在".to_string())?;
-    write_item_to_clipboard(&item, state.storage.attachments_dir())?;
+    Platform
+        .clipboard()
+        .write_item(&item, state.storage.attachments_dir())
+        .map_err(|error| error.message)?;
     let move_to_top = state
         .settings
         .lock()
@@ -346,12 +315,18 @@ fn update_settings(
 
     // 1. Rebind global hotkey if changed
     if prev.hotkey != settings.hotkey {
-        rebind_global_hotkey(&settings.hotkey)?;
+        Platform
+            .hotkey()
+            .set_shortcut(&settings.hotkey)
+            .map_err(|error| error.message)?;
     }
 
-    // 2. Apply Launch at Login in Windows registry if changed
+    // 2. Apply Launch at Login in the OS if changed
     if prev.launch_at_login != settings.launch_at_login {
-        set_launch_at_login(settings.launch_at_login)?;
+        Platform
+            .autostart()
+            .set_launch_at_login(settings.launch_at_login)
+            .map_err(|error| error.message)?;
     }
 
     // 3. Persist settings to SQLite
@@ -391,12 +366,13 @@ fn update_settings(
         *guard = settings.clone();
     }
 
-    let panel_raw = state.panel_hwnd.load(Ordering::SeqCst);
-    if panel_raw != 0 {
-        apply_acrylic(
-            HWND(panel_raw as *mut std::ffi::c_void),
-            resolve_dark_mode(&settings.theme),
-        );
+    // Re-apply the material only once the panel window has been shown at least.
+    if state.panel_handle.load(Ordering::SeqCst) != 0 {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = Platform
+                .appearance()
+                .apply_window_material(&window, resolve_dark_mode(&settings.theme));
+        }
     }
 
     let _ = app.emit("settings:changed", settings.clone());
@@ -409,18 +385,27 @@ fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, String>
 }
 
 #[tauri::command]
+fn get_platform_capabilities() -> CapabilitySet {
+    platform::capabilities()
+}
+
+#[tauri::command]
 fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
-    open_directory_in_explorer(state.storage.data_dir())
+    Platform
+        .source_app()
+        .reveal_in_file_manager(state.storage.data_dir())
+        .map_err(|error| error.message)
 }
 
 #[tauri::command]
 fn pick_ignored_app(app: AppHandle) -> Option<IgnoredApp> {
     let owner = app
         .get_webview_window("settings")
-        .and_then(|w| w.hwnd().ok())
-        .map(|h| h.0 as isize)
-        .unwrap_or(0);
-    pick_executable_dialog(owner).map(|(name, exe_path)| IgnoredApp { name, exe_path })
+        .and_then(|window| window_handle_of(&window));
+    Platform
+        .source_app()
+        .pick_app(owner)
+        .map(|(name, exe_path)| IgnoredApp { name, exe_path })
 }
 
 #[tauri::command]
@@ -440,10 +425,6 @@ fn quit_app(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if !ensure_single_instance_or_activate() {
-        return;
-    }
-
     let storage = Arc::new(Storage::open_default().expect("failed to initialize Clipaste storage"));
     let mut initial_settings = storage.get_settings();
 
@@ -453,7 +434,7 @@ pub fn run() {
         storage.data_dir_migration(),
         DataDirMigration::Migrated { .. }
     ) {
-        if let Err(e) = migrate_legacy_launch_at_login(initial_settings.launch_at_login) {
+        if let Err(e) = platform::migrate_legacy_autostart(initial_settings.launch_at_login) {
             eprintln!("[clipaste] 更新开机自启注册表失败: {e}");
         }
     }
@@ -489,8 +470,8 @@ pub fn run() {
             tray_icon: Mutex::new(None),
             panel_visible: Arc::new(AtomicBool::new(false)),
             last_shown_ms: Arc::new(AtomicI64::new(0)),
-            previous_hwnd: Arc::new(AtomicIsize::new(0)),
-            panel_hwnd: Arc::new(AtomicIsize::new(0)),
+            previous_handle: Arc::new(AtomicIsize::new(0)),
+            panel_handle: Arc::new(AtomicIsize::new(0)),
         })
         .register_uri_scheme_protocol("clipaste", move |_ctx, request| {
             let path = request.uri().path().trim_start_matches('/');
@@ -525,6 +506,7 @@ pub fn run() {
             get_resolved_theme,
             update_settings,
             get_storage_stats,
+            get_platform_capabilities,
             open_data_dir,
             pick_ignored_app,
             open_settings,
@@ -559,8 +541,17 @@ pub fn run() {
         .setup(move |app| {
             let app_handle = app.handle().clone();
 
+            // Single instance first: a secondary launch asks this process to
+            // show the panel and exits before any UI (tray/panel) is created.
+            Platform.single_instance().attach(app);
+
+            // Record the persisted shortcut before the listener thread starts.
+            let _ = Platform.hotkey().set_shortcut(&initial_hotkey);
+
             // Capture current clipboard item on startup if available
-            if let Ok(Some(initial_item)) = read_current_clipboard(setup_storage.icons_dir()) {
+            if let Ok(Some(initial_item)) =
+                Platform.clipboard().read_current(setup_storage.icons_dir())
+            {
                 let state = app.state::<AppState>();
                 let (max_count, retention) = state
                     .settings
@@ -629,38 +620,41 @@ pub fn run() {
                 *guard = Some(tray);
             }
 
-            // Start dedicated Win32 clipboard + global hotkey listener
+            // Start the platform clipboard + global hotkey listener
             let listener_storage = Arc::clone(&setup_storage);
             let listener_app = app_handle.clone();
-            start_clipboard_and_hotkey_thread(
-                setup_paused,
-                setup_ignored,
-                initial_hotkey,
-                setup_storage.icons_dir().to_path_buf(),
-                move |event| match event {
-                    MonitorEvent::NewItem(new_item) => {
-                        let state = listener_app.state::<AppState>();
-                        let (max_count, retention) = state
-                            .settings
-                            .lock()
-                            .map(|s| (s.max_history_count, s.retention_period.clone()))
-                            .unwrap_or((500, "1m".to_string()));
-                        if let Ok(saved) =
-                            listener_storage.upsert_item_with_policy(new_item, max_count, &retention)
-                        {
-                            let _ = listener_app.emit("clipboard:new", saved);
+            Platform
+                .watch()
+                .start(WatchContext {
+                    paused: setup_paused,
+                    ignored_apps: setup_ignored,
+                    icons_dir: setup_storage.icons_dir().to_path_buf(),
+                    on_event: Box::new(move |event| match event {
+                        MonitorEvent::NewItem(new_item) => {
+                            let state = listener_app.state::<AppState>();
+                            let (max_count, retention) = state
+                                .settings
+                                .lock()
+                                .map(|s| (s.max_history_count, s.retention_period.clone()))
+                                .unwrap_or((500, "1m".to_string()));
+                            if let Ok(saved) = listener_storage.upsert_item_with_policy(
+                                new_item,
+                                max_count,
+                                &retention,
+                            ) {
+                                let _ = listener_app.emit("clipboard:new", saved);
+                            }
                         }
-                    }
-                    MonitorEvent::HotkeyPressed { foreground_hwnd } => {
-                        let handle = listener_app.clone();
-                        let _ = listener_app.run_on_main_thread(move || {
-                            toggle_panel_internal(&handle, Some(foreground_hwnd));
-                        });
-                    }
-                },
-            )?;
+                        MonitorEvent::HotkeyPressed { foreground } => {
+                            let handle = listener_app.clone();
+                            let _ = listener_app.run_on_main_thread(move || {
+                                toggle_panel_internal(&handle, foreground);
+                            });
+                        }
+                    }),
+                })
+                .map_err(|error| error.message)?;
 
-            spawn_activate_watcher(app_handle.clone());
             show_panel_internal(&app_handle, None);
 
             Ok(())

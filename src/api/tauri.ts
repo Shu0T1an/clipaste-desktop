@@ -8,6 +8,7 @@ import {
   type FilterScope,
   type IgnoredApp,
   type PasteResult,
+  type PlatformCapabilities,
   type StorageStats,
 } from "../types";
 
@@ -284,6 +285,26 @@ export async function updateSettings(settings: AppSettings): Promise<AppSettings
     return mockSettings;
   }
   return invoke<AppSettings>("update_settings", { settings });
+}
+
+/** Capability table of the running platform (M0: Windows is all `full`). */
+export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {
+  if (!isTauriRuntime()) {
+    const full = { kind: "full" } as const;
+    return {
+      clipboardWatch: full,
+      imageTypes: full,
+      fileTypes: full,
+      autoPaste: full,
+      hotkey: full,
+      autostart: full,
+      material: full,
+      singleInstance: full,
+      sourceApp: full,
+      panelAnchor: full,
+    };
+  }
+  return invoke<PlatformCapabilities>("get_platform_capabilities");
 }
 
 export async function getStorageStats(): Promise<StorageStats> {
