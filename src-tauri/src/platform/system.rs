@@ -43,10 +43,11 @@ pub fn is_windows_dark_theme() -> bool {
     }
 }
 
-/// Autostart value name written by this (post-rename) build.
-const AUTOSTART_VALUE: &str = "ClipasteDesktop";
-/// Autostart value name written by pre-rename `clipaste-windows` builds.
-const LEGACY_AUTOSTART_VALUE: &str = "ClipasteWindows";
+/// Autostart value name written by this build (matches the product name).
+const AUTOSTART_VALUE: &str = "Clipaste";
+/// Autostart value names written by earlier builds, newest first:
+/// `ClipasteDesktop` (temporary directory name) and `ClipasteWindows` (pre-rename).
+const LEGACY_AUTOSTART_VALUES: [&str; 2] = ["ClipasteDesktop", "ClipasteWindows"];
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -104,12 +105,14 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
     res
 }
 
-/// After a data-directory migration, drop the legacy `ClipasteWindows` Run value and
-/// rebuild `ClipasteDesktop` from the persisted setting, so autostart never points at a
-/// value this build no longer reads.
+/// After a data-directory migration, drop the legacy `ClipasteWindows` / `ClipasteDesktop`
+/// Run values and rebuild `Clipaste` from the persisted setting, so autostart never points
+/// at a value name this build no longer reads.
 pub fn migrate_legacy_launch_at_login(enabled: bool) -> Result<(), String> {
     let hkey = open_run_key(KEY_SET_VALUE)?;
-    delete_run_value(hkey, LEGACY_AUTOSTART_VALUE);
+    for legacy in LEGACY_AUTOSTART_VALUES {
+        delete_run_value(hkey, legacy);
+    }
     let res = if enabled {
         write_run_value(hkey, AUTOSTART_VALUE)
     } else {

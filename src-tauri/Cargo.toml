@@ -3,6 +3,7 @@ name = "clipaste-desktop"
 version = "0.1.0"
 description = "Clipaste - Fast native cross-platform clipboard manager"
 authors = ["ts"]
+license = "MIT"
 edition = "2021"
 
 [lib]

@@ -30,7 +30,7 @@
 - **来源应用识别与品牌色提取**：自动提取来源 `.exe` 应用名称、48×48 透明 PNG 图标，并通过 36-bin 环形 HSV 色相直方图提取主品牌色渲染卡片头部。
 - **原生自动粘贴回原窗口**：呼出前记录原前台窗口 `HWND`；按 `Enter` / 双击 / `Alt + 1..9` 自动写回系统剪贴板（带自写回防回环标记）、隐藏面板、恢复原窗口焦点并发送 `Ctrl+V`；遇到管理员权限窗口时安全回退提示手动粘贴。
 - **隐私与稳定性**：尊重 Windows `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory` 排除标记；支持单实例运行、系统托盘常驻、暂停监听与失焦自动隐藏（图钉可固定）。
-- **SQLite 持久化与搜索**：数据保存在 `%LOCALAPPDATA%\ClipasteDesktop\`（WAL 模式 + 图片附件独立存储），支持自动去重、收藏置留、按类型筛选、折叠式胶囊搜索与关键词高亮。
+- **SQLite 持久化与搜索**：数据保存在 `%LOCALAPPDATA%\Clipaste\`（WAL 模式 + 图片附件独立存储），支持自动去重、收藏置留、按类型筛选、折叠式胶囊搜索与关键词高亮。
 - **桌面贴底毛玻璃视觉**：原生 Windows DWM Acrylic 毛玻璃、10 套强调色与跟随系统/浅色/深色主题实时切换。
 - **独立设置窗口（无 AI 冗余）**：按 `Ctrl + ,`、点击面板顶栏齿轮按钮或右键托盘「设置…」即可打开。支持自定义全局快捷键（实时重绑定与冲突提示）、历史保留时长与最大存放条数（100～2000 条/无限制）、开机自启动、隐藏托盘图标、忽略应用（`.exe` 排除）、纯文本粘贴修饰键、单击直接粘贴、复制提示音与存储空间统计。
 
@@ -82,12 +82,13 @@ npm run tauri build
 
 ## 从旧版本升级（数据迁移）
 
-早期 Windows 版本把数据放在 `%LOCALAPPDATA%\ClipasteWindows\`，当前版本使用 `%LOCALAPPDATA%\ClipasteDesktop\`。应用启动时会在**打开数据库之前**自动完成迁移：
+当前版本把数据放在 `%LOCALAPPDATA%\Clipaste\`。历史上有过两种旧目录：最初的 `%LOCALAPPDATA%\ClipasteWindows\`，以及过渡版本短暂使用过的 `%LOCALAPPDATA%\ClipasteDesktop\`。应用启动时会在**打开数据库之前**自动完成迁移：
 
-- 仅当旧目录存在且新目录没有实际数据时，整体移动旧目录（含 SQLite `-wal` / `-shm`）。
+- 新目录 `Clipaste` 没有实际数据、且任一个旧目录存在时，整体移动**较新**的旧目录（`ClipasteDesktop` 优先于 `ClipasteWindows`，含 SQLite `-wal` / `-shm`）；过渡版本的用户因此不需要再手动迁一次。
+- 两个旧目录都还带着各自的历史时，只迁移较新的那份，较旧的那份原样保留（两份数据库不会自动合并，设置窗口会给出提示）。
 - 移动前会检查 `-wal` / `-shm` 是否仍被其它进程占用，被占用则本次不迁移。
 - 移动失败时保留旧目录并继续使用旧路径，设置窗口「本地数据与存储空间」会显示提示；历史记录不会被删除或隐藏。
-- 迁移成功后会删除旧的 `ClipasteWindows` 开机自启注册表值，并按当前设置重建 `ClipasteDesktop`。
+- 迁移成功后清理只剩空目录的旧目录，并删除旧的 `ClipasteWindows` / `ClipasteDesktop` 开机自启注册表值，按当前设置重建 `Clipaste`。
 
 ## 目录结构
 
@@ -119,6 +120,10 @@ clipaste-desktop/
 
 ## 致谢
 
-- 视觉语言与核心交互参考 macOS 版 **Clipaste**，Windows 版本沿用同一套卡片、胶囊搜索与贴底面板的信息层级。
+- 视觉语言与核心交互参考 macOS 版 **Clipaste**（github.com/gangz1o/Clipaste），Windows 版本沿用同一套卡片、胶囊搜索与贴底面板的信息层级。
 - 界面细节与设计规范记录在 `docs/design-system.md` 与 `docs/visual-preview.html`，可对照 macOS 版评估一致性。
 - 感谢 Tauri、React、Rust 与 `windows` crate 生态提供的跨平台基础能力。
+
+## 协议
+
+本项目基于 [MIT License](LICENSE) 开源，Copyright (c) 2026 ts。

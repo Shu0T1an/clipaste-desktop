@@ -292,7 +292,7 @@ export async function getStorageStats(): Promise<StorageStats> {
       totalCount: 248,
       favoriteCount: 16,
       attachmentBytes: 18_400_000,
-      dataDir: "%LOCALAPPDATA%\\ClipasteDesktop\\",
+      dataDir: "%LOCALAPPDATA%\\Clipaste\\",
       dataDirNotice: null,
     };
   }

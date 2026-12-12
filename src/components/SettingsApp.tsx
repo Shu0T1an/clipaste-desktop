@@ -808,7 +808,7 @@ export const SettingsApp: React.FC = () => {
                   <div className="setting-row">
                     <div>
                       <div className="row-label">数据库与附件目录</div>
-                      <div className="row-sub">{stats?.dataDir || "%LOCALAPPDATA%\\ClipasteDesktop\\"}</div>
+                      <div className="row-sub">{stats?.dataDir || "%LOCALAPPDATA%\\Clipaste\\"}</div>
                     </div>
                     <button
                       type="button"
@@ -868,7 +868,7 @@ export const SettingsApp: React.FC = () => {
                   <div className="setting-row">
                     <span className="row-label">开源协议</span>
                     <span className="row-sub" style={{ fontSize: 12.5 }}>
-                      GPL-3.0 License
+                      MIT License
                     </span>
                   </div>
                   <div className="setting-row">

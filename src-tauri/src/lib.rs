@@ -68,7 +68,7 @@ fn build_ignored_set(apps: &[IgnoredApp]) -> HashSet<String> {
 
 fn ensure_single_instance_or_activate() -> bool {
     unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\ClipasteDesktopSingleInstanceMutex"));
+        let handle = CreateMutexW(None, false, w!("Local\\ClipasteSingleInstanceMutex"));
         if handle.is_err() {
             return true;
         }
@@ -76,7 +76,7 @@ fn ensure_single_instance_or_activate() -> bool {
             if let Ok(evt) = OpenEventW(
                 EVENT_MODIFY_STATE,
                 false,
-                w!("Local\\ClipasteDesktopActivateEvent"),
+                w!("Local\\ClipasteActivateEvent"),
             ) {
                 let _ = SetEvent(evt);
             }
@@ -90,7 +90,7 @@ fn spawn_activate_watcher(app: AppHandle) {
     std::thread::Builder::new()
         .name("clipaste-activate-watcher".to_string())
         .spawn(move || unsafe {
-            let Ok(evt) = CreateEventW(None, false, false, w!("Local\\ClipasteDesktopActivateEvent"))
+            let Ok(evt) = CreateEventW(None, false, false, w!("Local\\ClipasteActivateEvent"))
             else {
                 return;
             };
