@@ -71,8 +71,9 @@ fn window_handle_of(window: &tauri::WebviewWindow) -> Option<ForegroundHandle> {
 pub(crate) fn show_panel_internal(app: &AppHandle, captured_fg: Option<ForegroundHandle>) {
     let state = app.state::<AppState>();
 
-    // Remember which app should receive the paste target. The platform layer
-    // never reports our own panel as a valid foreground handle.
+    // Remember which app should receive the paste target. Validity is decided
+    // here, not in the platform layer: the platform only reports the raw
+    // foreground handle, the app knows its own panel handle and rejects it.
     let panel_handle = state.panel_handle.load(Ordering::SeqCst);
     if let Some(fg) = captured_fg.or_else(|| Platform.placement().foreground()) {
         if fg.0 != 0 && fg.0 != panel_handle {

@@ -184,7 +184,16 @@ impl Appearance for AppearanceImpl {
     }
 
     fn material_support(&self) -> Support {
-        Support::Full
+        // Full = native acrylic. The only degraded case the platform reports is
+        // the OS transparency toggle being off; the solid fallback color itself
+        // is chosen by the UI layer, never here.
+        if system::transparency_enabled() {
+            Support::Full
+        } else {
+            Support::Approx {
+                note: "系统「透明效果」已关闭，毛玻璃会退化为纯色",
+            }
+        }
     }
 }
 

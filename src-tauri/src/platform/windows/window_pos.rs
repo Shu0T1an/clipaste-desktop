@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicIsize, Ordering};
-
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -13,10 +11,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::platform::types::{ForegroundHandle, PanelRect};
 
 const HORIZONTAL_PANEL_HEIGHT_DIP: f64 = 320.0;
-
-/// Handle of our own panel, remembered when it is shown so that
-/// `foreground()` can never report the panel itself as the paste target.
-static PANEL_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
 /// Compute bottom-docked work-area rect on the monitor containing the mouse cursor (DPI-aware).
 pub fn compute_horizontal_panel_rect() -> PanelRect {
@@ -56,16 +50,15 @@ pub fn compute_horizontal_panel_rect() -> PanelRect {
     }
 }
 
-/// Remember the panel handle (set right before positioning the window).
-pub fn set_panel_handle(hwnd: isize) {
-    PANEL_HANDLE.store(hwnd, Ordering::SeqCst);
-}
-
-/// Foreground window, `None` when there is none or when it is our own panel.
+/// The foreground window, `None` only when the system reports no foreground
+/// window at all.
+///
+/// This deliberately answers a pure fact. Whether that handle is a *valid*
+/// paste target (not our own panel, not zero) is business logic owned by the
+/// app layer, which knows its panel handle via `window_handle`.
 pub fn foreground_handle() -> Option<ForegroundHandle> {
     let raw = unsafe { GetForegroundWindow().0 as isize };
-    let panel = PANEL_HANDLE.load(Ordering::SeqCst);
-    if raw == 0 || raw == panel {
+    if raw == 0 {
         None
     } else {
         Some(ForegroundHandle(raw))
@@ -74,7 +67,6 @@ pub fn foreground_handle() -> Option<ForegroundHandle> {
 
 /// Position the panel flush at the bottom of the cursor's screen, show it, and give it focus.
 pub fn show_panel_at(hwnd: HWND, rect: PanelRect) {
-    set_panel_handle(hwnd.0 as isize);
     unsafe {
         let _ = SetWindowPos(
             hwnd,
