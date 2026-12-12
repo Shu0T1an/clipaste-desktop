@@ -97,8 +97,22 @@ npm run tauri build -- --no-bundle
 npm run tauri build
 ```
 
+### 持续集成
+
+CI 分两道闸：PR 上只跑 `CI`（`.github/workflows/ci.yml`）——前端 `npm run build`、**Windows 上的 Rust `cargo check` + `cargo test -p clipaste-desktop`**、以及 Playwright e2e，目标 4 分钟内出结果；合并到 `main` 或打 `v*` tag 后才跑 `Build`（`.github/workflows/build.yml`）——Windows 安装包、Ubuntu 骨架验收（跨平台 port 落地前允许失败）与 Windows 热键冒烟。只改 `**/*.md`、`docs/**`、`design/**`、`.gitignore` 的 PR 不触发 `CI`。
+
+Rust 步骤带 `swatinem/rust-cache`：首次运行（缓存未命中）要冷编译一遍 Rust 依赖，缓存命中后整个闸门通常是 1–2 分钟。
+
+本地复现 PR 闸门：
+
+```bash
+npm ci && npm run build                                        # 前端 tsc + vite
+cd src-tauri && cargo check && cargo test -p clipaste-desktop   # Windows 上的 Rust 闸门
+npx playwright test                                            # 浏览器 e2e
+```
+
 ### 发布产物
-推送到 `main` 或打 `v*` tag 会触发 `.github/workflows/build.yml`，在 Windows / Ubuntu 上构建并上传安装包 artifact；在 GitHub 上发布 Release 时，同一工作流会把构建产物附加到该 Release。
+打 `v*` tag 会触发 `.github/workflows/build.yml`，在 Windows / Ubuntu 上构建并上传安装包 artifact；该 tag 还没有 Release 时会创建它并把安装包附加进去，已有的 Release 则直接补充产物。`main` 上的普通推送同样完整构建并保留 artifact，但不创建 Release。
 
 ## 从旧版本升级（数据迁移）
 

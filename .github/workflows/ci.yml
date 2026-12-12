@@ -1,0 +1,78 @@
+name: CI
+
+# Fast pull-request gate (target: finished in ~4 minutes).
+#
+# Only what can break a pull request is verified here: the frontend build, the
+# Rust checks and unit tests on the primary (Windows) platform, and the browser
+# e2e suite. Installers, the Linux skeleton build and the Windows hotkey smoke
+# test run after merge in build.yml, never on a PR.
+#
+# Docs-only changes (Markdown, design/docs trees, .gitignore) do not trigger CI.
+
+on:
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'design/**'
+      - '.gitignore'
+  workflow_dispatch:
+
+concurrency:
+  # Several pushes to the same PR must not queue several full gates; the newest
+  # push cancels the superseded run.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend (tsc + vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend (tsc + vite)
+        run: npm run build
+
+  rust:
+    # Windows is the shipped platform, so this is where the Rust unit tests must
+    # run. `cargo check`/`cargo test` here do not enable the `custom-protocol`
+    # feature, so the crate compiles without needing a built frontend `dist/`.
+    name: Rust checks (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Check Rust (cargo check)
+        run: cargo check --manifest-path src-tauri/Cargo.toml -p clipaste-desktop
+
+      - name: Run Rust unit tests (cargo test)
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p clipaste-desktop -- --nocapture
+
+  e2e-web:
+    name: Playwright (Chromium)
+    uses: Shu0T1an/qa-toolkit/.github/workflows/e2e-web.yml@v1
+    with:
+      node-version: '20'
+      playwright-config: 'playwright.config.ts'
+      install-command: 'npm ci'
+      test-command: 'npx playwright test'
