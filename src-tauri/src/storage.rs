@@ -1,22 +1,197 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
 use crate::models::{
-    AppSettings, ClipboardItem, ContentType, NewClipboardItem, QueryParams, StorageStats,
+    AppSettings, ClipboardItem, ContentType, DataDirNotice, NewClipboardItem, QueryParams,
+    StorageStats,
 };
 
 const DEFAULT_MAX_UNPINNED_ITEMS: usize = 500;
+
+/// Directory name used under `%LOCALAPPDATA%` since the `clipaste-desktop` rename.
+const DATA_DIR_NAME: &str = "ClipasteDesktop";
+/// Directory name used by pre-rename (`clipaste-windows`) builds.
+const LEGACY_DATA_DIR_NAME: &str = "ClipasteWindows";
+/// SQLite sidecar files that must not be held open by another process.
+const SQLITE_SIDECAR_FILES: [&str; 2] = ["clipaste.db-wal", "clipaste.db-shm"];
+
+/// Outcome of the legacy -> current data-directory migration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataDirMigration {
+    /// Nothing to migrate: the current directory is already in use (or fresh install).
+    NotNeeded,
+    /// The legacy directory was moved as a whole to the current location.
+    Migrated { from: PathBuf },
+    /// Migration was skipped or failed; the legacy directory stays in use so that no
+    /// history is ever lost.
+    Fallback { from: PathBuf, reason: String },
+}
+
+impl DataDirMigration {
+    /// User-facing hint for the Settings window, `None` when nothing noteworthy happened.
+    fn notice(&self) -> Option<DataDirNotice> {
+        match self {
+            DataDirMigration::NotNeeded => None,
+            DataDirMigration::Migrated { from } => Some(DataDirNotice {
+                kind: "migrated".to_string(),
+                message: format!(
+                    "历史记录已迁移到新目录：%LOCALAPPDATA%\\{DATA_DIR_NAME}\\。"
+                ),
+                legacy_dir: Some(from.to_string_lossy().to_string()),
+            }),
+            DataDirMigration::Fallback { from, reason } => Some(DataDirNotice {
+                kind: "fallback".to_string(),
+                message: format!(
+                    "旧数据目录暂时无法迁移到 %LOCALAPPDATA%\\{DATA_DIR_NAME}\\（{reason}），当前继续使用旧目录，历史记录不会丢失。"
+                ),
+                legacy_dir: Some(from.to_string_lossy().to_string()),
+            }),
+        }
+    }
+}
+
+/// Resolved data directory plus how it was obtained.
+#[derive(Debug, Clone)]
+pub struct DataDirPlan {
+    pub data_dir: PathBuf,
+    pub migration: DataDirMigration,
+}
+
+/// Pick the data directory, moving the legacy directory when it is safe to do so.
+///
+/// Must be called *before* the SQLite connection is opened: moving a live WAL database
+/// directory would lose the `-wal`/`-shm` sidecar files.
+pub fn plan_data_dir(base: &Path) -> DataDirPlan {
+    plan_data_dir_with(base, move_dir_with_retry)
+}
+
+fn plan_data_dir_with(
+    base: &Path,
+    mover: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> DataDirPlan {
+    let current = base.join(DATA_DIR_NAME);
+    let legacy = base.join(LEGACY_DATA_DIR_NAME);
+
+    let not_needed = DataDirPlan {
+        data_dir: current.clone(),
+        migration: DataDirMigration::NotNeeded,
+    };
+
+    // An unrelated file squats on the new path: never delete it, keep the legacy dir.
+    if current.exists() && !current.is_dir() {
+        if legacy.exists() {
+            return fallback(
+                legacy,
+                format!("目标路径 {} 已被同名文件占用", current.display()),
+            );
+        }
+        return not_needed;
+    }
+
+    // Something already lives in the current directory (fresh install or an earlier
+    // run of this version) -> never touch it.
+    if current.exists() && !dir_is_disposable(&current) {
+        return not_needed;
+    }
+    if !legacy.exists() {
+        return not_needed;
+    }
+
+    // An interrupted previous migration can leave empty `attachments/` + `icons/`
+    // scaffolding behind; that is the only content we are allowed to discard.
+    if current.exists() {
+        if let Err(e) = fs::remove_dir_all(&current) {
+            return fallback(legacy, format!("清理残留空目录失败: {e}"));
+        }
+    }
+
+    // A stale `-wal`/`-shm` held open by another process (crashed instance, AV scanner)
+    // would make the move fail halfway, so bail out up front.
+    if let Err(reason) = ensure_sidecar_files_free(&legacy) {
+        return fallback(legacy, reason);
+    }
+
+    match mover(&legacy, &current) {
+        Ok(()) => DataDirPlan {
+            data_dir: current,
+            migration: DataDirMigration::Migrated { from: legacy },
+        },
+        Err(e) => fallback(legacy, format!("移动目录失败: {e}")),
+    }
+}
+
+fn fallback(legacy: PathBuf, reason: String) -> DataDirPlan {
+    DataDirPlan {
+        data_dir: legacy.clone(),
+        migration: DataDirMigration::Fallback {
+            from: legacy,
+            reason,
+        },
+    }
+}
+
+/// `true` when the path is a directory holding nothing but (nested) empty directories.
+fn dir_is_disposable(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() || !dir_is_disposable(&entry.path()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Refuse to move a directory whose SQLite sidecar files are still locked elsewhere.
+fn ensure_sidecar_files_free(dir: &Path) -> Result<(), String> {
+    for name in SQLITE_SIDECAR_FILES {
+        let path = dir.join(name);
+        if !path.exists() {
+            continue;
+        }
+        // Read+write without truncation: a handle held without FILE_SHARE_WRITE access
+        // makes this fail, which is exactly the condition that breaks a directory move.
+        match fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => drop(file),
+            Err(e) => return Err(format!("{name} 仍被占用: {e}")),
+        }
+    }
+    Ok(())
+}
+
+/// Rename with a few short retries: antivirus / indexer handles are usually transient.
+fn move_dir_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
 
 pub struct Storage {
     conn: Mutex<Connection>,
     data_dir: PathBuf,
     attachments_dir: PathBuf,
     icons_dir: PathBuf,
+    migration: DataDirMigration,
 }
 
 impl Storage {
@@ -24,8 +199,18 @@ impl Storage {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir());
-        let data_dir = base.join("ClipasteWindows");
-        Self::open_at(data_dir)
+        Self::open_with_base(base)
+    }
+
+    /// Resolve + migrate the data directory, then open SQLite (in that order).
+    fn open_with_base(base: PathBuf) -> Result<Self, String> {
+        let plan = plan_data_dir(&base);
+        if let DataDirMigration::Fallback { reason, .. } = &plan.migration {
+            eprintln!("[clipaste] 数据目录迁移未完成，继续使用旧目录: {reason}");
+        }
+        let mut storage = Self::open_at(plan.data_dir)?;
+        storage.migration = plan.migration;
+        Ok(storage)
     }
 
     pub fn open_at(data_dir: PathBuf) -> Result<Self, String> {
@@ -77,11 +262,17 @@ impl Storage {
             data_dir,
             attachments_dir,
             icons_dir,
+            migration: DataDirMigration::NotNeeded,
         })
     }
 
     pub fn attachments_dir(&self) -> &Path {
         &self.attachments_dir
+    }
+
+    /// How the data directory was resolved (used to fix up legacy autostart entries).
+    pub fn data_dir_migration(&self) -> &DataDirMigration {
+        &self.migration
     }
 
     pub fn icons_dir(&self) -> &Path {
@@ -247,6 +438,7 @@ impl Storage {
             favorite_count: favorite_count.max(0) as usize,
             attachment_bytes,
             data_dir: self.data_dir.to_string_lossy().to_string(),
+            data_dir_notice: self.migration.notice(),
         })
     }
 
@@ -658,5 +850,246 @@ mod tests {
         assert_eq!(stats.total_count, 3); // 2 unpinned + 1 favorite
 
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    // ---- legacy `ClipasteWindows` -> `ClipasteDesktop` data directory migration ----
+
+    fn migration_base() -> PathBuf {
+        std::env::temp_dir().join(format!("clipaste_migration_{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn migrates_legacy_dir_when_current_absent() {
+        let base = migration_base();
+        let legacy = base.join("ClipasteWindows");
+        fs::create_dir_all(legacy.join("attachments")).unwrap();
+        fs::write(legacy.join("clipaste.db"), b"sqlite-bytes").unwrap();
+        fs::write(legacy.join("clipaste.db-wal"), b"wal-bytes").unwrap();
+        fs::write(legacy.join("attachments").join("a.png"), b"png").unwrap();
+
+        let plan = plan_data_dir(&base);
+        let current = base.join("ClipasteDesktop");
+
+        assert_eq!(plan.data_dir, current);
+        assert!(matches!(plan.migration, DataDirMigration::Migrated { .. }));
+        assert_eq!(plan.migration.notice().unwrap().kind, "migrated");
+        // Whole directory moved, WAL sidecar included, legacy path gone.
+        assert!(!legacy.exists());
+        assert_eq!(
+            fs::read(current.join("clipaste.db")).unwrap(),
+            b"sqlite-bytes"
+        );
+        assert_eq!(
+            fs::read(current.join("clipaste.db-wal")).unwrap(),
+            b"wal-bytes"
+        );
+        assert!(current.join("attachments").join("a.png").exists());
+
+        // Second launch: nothing left to migrate and no hint is shown any more.
+        let again = plan_data_dir(&base);
+        assert_eq!(again.data_dir, current);
+        assert!(matches!(again.migration, DataDirMigration::NotNeeded));
+        assert!(again.migration.notice().is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keeps_current_dir_when_both_exist() {
+        let base = migration_base();
+        let legacy = base.join("ClipasteWindows");
+        let current = base.join("ClipasteDesktop");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&current).unwrap();
+        fs::write(legacy.join("clipaste.db"), b"legacy").unwrap();
+        fs::write(current.join("clipaste.db"), b"current").unwrap();
+
+        let plan = plan_data_dir(&base);
+        assert_eq!(plan.data_dir, current);
+        assert!(matches!(plan.migration, DataDirMigration::NotNeeded));
+        // Nothing is deleted on either side.
+        assert_eq!(fs::read(legacy.join("clipaste.db")).unwrap(), b"legacy");
+        assert_eq!(fs::read(current.join("clipaste.db")).unwrap(), b"current");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn creates_new_dir_when_neither_exists() {
+        let base = migration_base();
+        let plan = plan_data_dir(&base);
+        assert_eq!(plan.data_dir, base.join("ClipasteDesktop"));
+        assert!(matches!(plan.migration, DataDirMigration::NotNeeded));
+        // Nothing is created here; Storage::open_at does that after the decision.
+        assert!(!plan.data_dir.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replaces_empty_scaffolding_left_by_interrupted_migration() {
+        let base = migration_base();
+        let legacy = base.join("ClipasteWindows");
+        let current = base.join("ClipasteDesktop");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("clipaste.db"), b"legacy").unwrap();
+        // Empty leftovers from a crashed/failed previous attempt must not hide history.
+        fs::create_dir_all(current.join("attachments")).unwrap();
+        fs::create_dir_all(current.join("icons")).unwrap();
+
+        let plan = plan_data_dir(&base);
+        assert_eq!(plan.data_dir, current);
+        assert!(matches!(plan.migration, DataDirMigration::Migrated { .. }));
+        assert_eq!(fs::read(current.join("clipaste.db")).unwrap(), b"legacy");
+        assert!(!legacy.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn falls_back_to_legacy_dir_when_move_fails() {
+        let base = migration_base();
+        let legacy = base.join("ClipasteWindows");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("clipaste.db"), b"legacy").unwrap();
+
+        let plan = plan_data_dir_with(&base, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "file locked by another process",
+            ))
+        });
+
+        assert_eq!(plan.data_dir, legacy);
+        match &plan.migration {
+            DataDirMigration::Fallback { reason, .. } => {
+                assert!(reason.contains("移动目录失败"));
+            }
+            other => panic!("expected fallback, got {other:?}"),
+        }
+        assert_eq!(plan.migration.notice().unwrap().kind, "fallback");
+        // Legacy directory and its data are intact.
+        assert_eq!(fs::read(legacy.join("clipaste.db")).unwrap(), b"legacy");
+        assert!(!base.join("ClipasteDesktop").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn falls_back_to_legacy_dir_when_target_path_is_a_file() {
+        let base = migration_base();
+        let legacy = base.join("ClipasteWindows");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("clipaste.db"), b"legacy").unwrap();
+        fs::write(base.join("ClipasteDesktop"), b"squatter").unwrap();
+
+        let plan = plan_data_dir(&base);
+        assert_eq!(plan.data_dir, legacy);
+        assert!(matches!(plan.migration, DataDirMigration::Fallback { .. }));
+        assert_eq!(fs::read(legacy.join("clipaste.db")).unwrap(), b"legacy");
+        // The squatting file is left alone.
+        assert_eq!(fs::read(base.join("ClipasteDesktop")).unwrap(), b"squatter");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stats_expose_migration_notice_and_new_dir() {
+        let base = migration_base();
+        let legacy = base.join("ClipasteWindows");
+        fs::create_dir_all(legacy.join("attachments")).unwrap();
+        fs::write(legacy.join("attachments").join("a.png"), b"png").unwrap();
+
+        let plan = plan_data_dir(&base);
+        let mut store = Storage::open_at(plan.data_dir.clone()).unwrap();
+        store.migration = plan.migration;
+
+        let stats = store.get_stats().unwrap();
+        assert_eq!(
+            stats.data_dir,
+            base.join("ClipasteDesktop").to_string_lossy()
+        );
+        let notice = stats.data_dir_notice.expect("migration notice expected");
+        assert_eq!(notice.kind, "migrated");
+        assert!(notice.legacy_dir.unwrap().ends_with("ClipasteWindows"));
+
+        drop(store);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// End-to-end check of the real upgrade path: a populated legacy database must be
+    /// moved as a whole and stay readable afterwards, and the second launch must be a no-op.
+    #[test]
+    fn open_with_base_moves_legacy_history_into_new_dir() {
+        let base = migration_base();
+        let legacy = base.join("ClipasteWindows");
+        {
+            let old = Storage::open_at(legacy.clone()).unwrap();
+            old.upsert_item(NewClipboardItem {
+                content_hash: compute_hash("text", b"legacy item"),
+                content_type: ContentType::Text,
+                plain_text: Some("legacy item".into()),
+                text_preview: "legacy item".into(),
+                image_png_bytes: None,
+                image_width: None,
+                image_height: None,
+                file_paths: vec![],
+                source_app_name: Some("Notepad".into()),
+                source_exe_path: None,
+                source_icon_file: None,
+                dominant_color_hex: None,
+            })
+            .unwrap();
+        }
+
+        let store = Storage::open_with_base(base.clone()).unwrap();
+        assert!(matches!(
+            store.data_dir_migration(),
+            DataDirMigration::Migrated { .. }
+        ));
+        assert!(!legacy.exists());
+        assert_eq!(
+            store
+                .get_stats()
+                .unwrap()
+                .data_dir_notice
+                .expect("notice")
+                .kind,
+            "migrated"
+        );
+
+        let items = store
+            .list_items(&QueryParams {
+                filter: None,
+                search: None,
+                limit: None,
+                offset: None,
+            })
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text_preview, "legacy item");
+        drop(store);
+
+        // Second launch: new dir owns the data now, nothing is moved and no hint remains.
+        let again = Storage::open_with_base(base.clone()).unwrap();
+        assert!(matches!(
+            again.data_dir_migration(),
+            DataDirMigration::NotNeeded
+        ));
+        assert!(again.get_stats().unwrap().data_dir_notice.is_none());
+        assert_eq!(
+            again
+                .list_items(&QueryParams {
+                    filter: None,
+                    search: None,
+                    limit: None,
+                    offset: None,
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(again);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

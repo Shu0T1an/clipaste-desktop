@@ -1,22 +1,36 @@
-# Clipaste for Windows
+# Clipaste
 
-Windows 原生体验的轻量剪贴板历史管理器，视觉语言与核心交互参考 macOS 版 Clipaste，基于 **Tauri 2 + React + TypeScript + Rust + Win32 API** 构建。
+原生体验的轻量剪贴板历史管理器，视觉语言与核心交互参考 macOS 版 Clipaste。Windows 版先行发布，macOS 与 Linux 版本在路线图中。技术栈：**Tauri 2 + React + TypeScript + Rust + 原生平台 API**。
+
+## 平台路线
+
+| 平台 | 状态 | 说明 |
+| --- | --- | --- |
+| Windows 10 / 11 | 首发版本 | Win32 事件驱动监听、DWM Acrylic 毛玻璃、自动粘贴回原窗口 |
+| macOS | 其次 | 复用同一套 React 前端与 SQLite 数据层，接入 NSPasteboard / Accessibility |
+| Linux（X11） | 再次 | X11 下支持全局热键与模拟粘贴 |
+| Linux（Wayland） | 降级模式 | 受协议限制，**不保证自动粘贴**，仅提供面板浏览与写回系统剪贴板 |
+
+数据目录与数据库结构在三个平台保持一致（`clipaste.db` + `attachments/` + `icons/`），便于后续跨平台共用同一份历史记录格式。
 
 ## 界面预览
 
 ### 浅色模式
-![Clipaste Windows 浅色模式](docs/assets/preview-light.png)
+![Clipaste 浅色模式](docs/assets/preview-light.png)
 
 ### 深色模式
-![Clipaste Windows 深色模式](docs/assets/preview-dark.png)
+![Clipaste 深色模式](docs/assets/preview-dark.png)
 
-## 已实现功能（Phase 1 MVP）
+### 设置窗口
+![Clipaste 设置窗口](docs/assets/settings-preview-general.png)
+
+## 已实现功能（Windows）
 
 - **Win32 事件驱动剪贴板监听**：后台独立线程通过 `AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE` 实时监听，支持**纯文本、链接、代码、颜色值、图片（PNG / CF_DIB / CF_DIBV5）与文件列表（CF_HDROP）**。
 - **来源应用识别与品牌色提取**：自动提取来源 `.exe` 应用名称、48×48 透明 PNG 图标，并通过 36-bin 环形 HSV 色相直方图提取主品牌色渲染卡片头部。
 - **原生自动粘贴回原窗口**：呼出前记录原前台窗口 `HWND`；按 `Enter` / 双击 / `Alt + 1..9` 自动写回系统剪贴板（带自写回防回环标记）、隐藏面板、恢复原窗口焦点并发送 `Ctrl+V`；遇到管理员权限窗口时安全回退提示手动粘贴。
 - **隐私与稳定性**：尊重 Windows `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory` 排除标记；支持单实例运行、系统托盘常驻、暂停监听与失焦自动隐藏（图钉可固定）。
-- **SQLite 持久化与搜索**：数据保存在 `%LOCALAPPDATA%\ClipasteWindows\`（WAL 模式 + 图片附件独立存储），支持自动去重、收藏置留、按类型筛选、折叠式胶囊搜索与关键词高亮。
+- **SQLite 持久化与搜索**：数据保存在 `%LOCALAPPDATA%\ClipasteDesktop\`（WAL 模式 + 图片附件独立存储），支持自动去重、收藏置留、按类型筛选、折叠式胶囊搜索与关键词高亮。
 - **桌面贴底毛玻璃视觉**：原生 Windows DWM Acrylic 毛玻璃、10 套强调色与跟随系统/浅色/深色主题实时切换。
 - **独立设置窗口（无 AI 冗余）**：按 `Ctrl + ,`、点击面板顶栏齿轮按钮或右键托盘「设置…」即可打开。支持自定义全局快捷键（实时重绑定与冲突提示）、历史保留时长与最大存放条数（100～2000 条/无限制）、开机自启动、隐藏托盘图标、忽略应用（`.exe` 排除）、纯文本粘贴修饰键、单击直接粘贴、复制提示音与存储空间统计。
 
@@ -36,9 +50,9 @@ Windows 原生体验的轻量剪贴板历史管理器，视觉语言与核心交
 ## 快速运行
 
 ### 直接运行已构建的 Release 程序
-双击或命令行运行：
+双击或命令行运行（路径按本机实际检出位置替换）：
 ```powershell
-d:\Project\Clipaste-Windows\src-tauri\target\release\clipaste-windows.exe
+src-tauri\target\release\clipaste-desktop.exe
 ```
 
 ### 本地开发模式
@@ -52,18 +66,33 @@ npm run tauri dev
 # 前端类型检查与构建
 npm run build
 
-# Rust 单元测试与 Win32 剪贴板回写测试
+# Rust 单元测试（含数据目录迁移测试）
 cd src-tauri
-cargo test
+cargo test -p clipaste-desktop
 
 # 构建优化版独立可执行文件（内嵌前端 dist，无需启动 Vite）
 npm run tauri build -- --no-bundle
+
+# 构建安装包（Windows 上产出 .msi / .exe）
+npm run tauri build
 ```
+
+### 发布产物
+推送到 `main` 或打 `v*` tag 会触发 `.github/workflows/build.yml`，在 Windows / Ubuntu 上构建并上传安装包 artifact；在 GitHub 上发布 Release 时，同一工作流会把构建产物附加到该 Release。
+
+## 从旧版本升级（数据迁移）
+
+早期 Windows 版本把数据放在 `%LOCALAPPDATA%\ClipasteWindows\`，当前版本使用 `%LOCALAPPDATA%\ClipasteDesktop\`。应用启动时会在**打开数据库之前**自动完成迁移：
+
+- 仅当旧目录存在且新目录没有实际数据时，整体移动旧目录（含 SQLite `-wal` / `-shm`）。
+- 移动前会检查 `-wal` / `-shm` 是否仍被其它进程占用，被占用则本次不迁移。
+- 移动失败时保留旧目录并继续使用旧路径，设置窗口「本地数据与存储空间」会显示提示；历史记录不会被删除或隐藏。
+- 迁移成功后会删除旧的 `ClipasteWindows` 开机自启注册表值，并按当前设置重建 `ClipasteDesktop`。
 
 ## 目录结构
 
 ```text
-Clipaste-Windows/
+clipaste-desktop/
   design/
     tokens.css               # 视觉设计 Token（浅色/深色主题 + 10 强调色）
   docs/
@@ -71,18 +100,25 @@ Clipaste-Windows/
     visual-preview.html      # 独立 HTML 视觉交互原型
   src/                       # React + TypeScript 前端
     api/tauri.ts             # Tauri IPC 与事件订阅封装
-    components/              # HeaderBar、ClipboardCard
+    components/              # HeaderBar、ClipboardCard、SettingsApp
     styles/app.css           # 贴底毛玻璃与卡片样式
   src-tauri/                 # Rust + Win32 后端
     src/
       models.rs              # 核心数据模型
       classifier.rs          # 智能分类与 SHA-256 去重哈希
       dominant_color.rs      # 36-bin HSV 图标主色提取
-      storage.rs             # SQLite WAL 存储与附件管理
+      storage.rs             # SQLite WAL 存储、附件管理与旧数据目录迁移
       platform/
         clipboard.rs         # WM_CLIPBOARDUPDATE 监听 + Ctrl+Shift+V 热键 + 剪贴板读写
         app_icon.rs          # 来源进程识别与 HICON -> PNG 提取
         paste.rs             # 焦点恢复与 SendInput(Ctrl+V) 自动粘贴
+        system.rs            # 开机自启、系统主题、文件选择对话框
         vibrancy.rs          # Windows Acrylic 毛玻璃材质
         window_pos.rs        # 多屏与 DPI 感知的贴底定位
 ```
+
+## 致谢
+
+- 视觉语言与核心交互参考 macOS 版 **Clipaste**，Windows 版本沿用同一套卡片、胶囊搜索与贴底面板的信息层级。
+- 界面细节与设计规范记录在 `docs/design-system.md` 与 `docs/visual-preview.html`，可对照 macOS 版评估一致性。
+- 感谢 Tauri、React、Rust 与 `windows` crate 生态提供的跨平台基础能力。

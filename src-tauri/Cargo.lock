@@ -358,7 +358,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "clipaste-windows"
+name = "clipaste-desktop"
 version = "0.1.0"
 dependencies = [
  "chrono",

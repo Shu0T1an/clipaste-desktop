@@ -57,7 +57,7 @@ fn fmt_png() -> u32 {
 
 fn fmt_self_write() -> u32 {
     *FMT_SELF_WRITE
-        .get_or_init(|| unsafe { RegisterClipboardFormatW(w!("ClipasteWindowsSelfWrite")) })
+        .get_or_init(|| unsafe { RegisterClipboardFormatW(w!("ClipasteDesktopSelfWrite")) })
 }
 
 fn fmt_exclude_monitor() -> u32 {
@@ -214,7 +214,7 @@ pub fn start_clipboard_and_hotkey_thread(
         .spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let hinstance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
-            let class_name = w!("ClipasteWindowsMessageWindow");
+            let class_name = w!("ClipasteDesktopMessageWindow");
 
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(message_wnd_proc),

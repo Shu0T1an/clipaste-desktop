@@ -5,7 +5,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SAM_FLAGS, REG_SZ,
 };
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -43,37 +43,83 @@ pub fn is_windows_dark_theme() -> bool {
     }
 }
 
-/// Enable or disable Launch at Login under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+/// Autostart value name written by this (post-rename) build.
+const AUTOSTART_VALUE: &str = "ClipasteDesktop";
+/// Autostart value name written by pre-rename `clipaste-windows` builds.
+const LEGACY_AUTOSTART_VALUE: &str = "ClipasteWindows";
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn open_run_key(access: REG_SAM_FLAGS) -> Result<HKEY, String> {
+    let mut hkey = HKEY::default();
     unsafe {
-        let mut hkey = HKEY::default();
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
             w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
             0,
-            KEY_SET_VALUE,
+            access,
             &mut hkey,
         )
         .ok()
         .map_err(|e| format!("打开注册表 Run 项失败: {e}"))?;
-
-        let res = if enabled {
-            let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
-            let quoted = format!("\"{}\"", exe.to_string_lossy());
-            let wide: Vec<u16> = quoted.encode_utf16().chain(std::iter::once(0)).collect();
-            let byte_slice =
-                std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-            RegSetValueExW(hkey, w!("ClipasteWindows"), 0, REG_SZ, Some(byte_slice))
-                .ok()
-                .map_err(|e| format!("写入开机自启注册表失败: {e}"))
-        } else {
-            let _ = RegDeleteValueW(hkey, w!("ClipasteWindows"));
-            Ok(())
-        };
-
-        let _ = RegCloseKey(hkey);
-        res
     }
+    Ok(hkey)
+}
+
+fn write_run_value(hkey: HKEY, value_name: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+    let quoted = format!("\"{}\"", exe.to_string_lossy());
+    let value = wide(&quoted);
+    let name = wide(value_name);
+    let byte_slice =
+        unsafe { std::slice::from_raw_parts(value.as_ptr() as *const u8, value.len() * 2) };
+    unsafe {
+        RegSetValueExW(hkey, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(byte_slice))
+            .ok()
+            .map_err(|e| format!("写入开机自启注册表失败: {e}"))
+    }
+}
+
+fn delete_run_value(hkey: HKEY, value_name: &str) {
+    let name = wide(value_name);
+    unsafe {
+        let _ = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
+    }
+}
+
+/// Enable or disable Launch at Login under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    let hkey = open_run_key(KEY_SET_VALUE)?;
+    let res = if enabled {
+        write_run_value(hkey, AUTOSTART_VALUE)
+    } else {
+        delete_run_value(hkey, AUTOSTART_VALUE);
+        Ok(())
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    res
+}
+
+/// After a data-directory migration, drop the legacy `ClipasteWindows` Run value and
+/// rebuild `ClipasteDesktop` from the persisted setting, so autostart never points at a
+/// value this build no longer reads.
+pub fn migrate_legacy_launch_at_login(enabled: bool) -> Result<(), String> {
+    let hkey = open_run_key(KEY_SET_VALUE)?;
+    delete_run_value(hkey, LEGACY_AUTOSTART_VALUE);
+    let res = if enabled {
+        write_run_value(hkey, AUTOSTART_VALUE)
+    } else {
+        delete_run_value(hkey, AUTOSTART_VALUE);
+        Ok(())
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    res
 }
 
 pub fn open_directory_in_explorer(path: &Path) -> Result<(), String> {

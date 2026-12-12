@@ -81,11 +81,19 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showSmartFilters: true,
 };
 
+export interface DataDirNotice {
+  /// "migrated" | "fallback"
+  kind: "migrated" | "fallback" | string;
+  message: string;
+  legacyDir: string | null;
+}
+
 export interface StorageStats {
   totalCount: number;
   favoriteCount: number;
   attachmentBytes: number;
   dataDir: string;
+  dataDirNotice?: DataDirNotice | null;
 }
 
 export interface PasteResult {

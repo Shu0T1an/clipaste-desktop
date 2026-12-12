@@ -30,11 +30,12 @@ use crate::platform::clipboard::{
 };
 use crate::platform::paste::hide_restore_and_paste;
 use crate::platform::system::{
-    is_windows_dark_theme, open_directory_in_explorer, pick_executable_dialog, set_launch_at_login,
+    is_windows_dark_theme, migrate_legacy_launch_at_login, open_directory_in_explorer,
+    pick_executable_dialog, set_launch_at_login,
 };
 use crate::platform::vibrancy::apply_acrylic;
 use crate::platform::window_pos::{get_foreground_hwnd_raw, hide_panel_hwnd, show_bottom_panel};
-use crate::storage::Storage;
+use crate::storage::{DataDirMigration, Storage};
 
 pub struct AppState {
     pub storage: Arc<Storage>,
@@ -67,7 +68,7 @@ fn build_ignored_set(apps: &[IgnoredApp]) -> HashSet<String> {
 
 fn ensure_single_instance_or_activate() -> bool {
     unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\ClipasteWindowsSingleInstanceMutex"));
+        let handle = CreateMutexW(None, false, w!("Local\\ClipasteDesktopSingleInstanceMutex"));
         if handle.is_err() {
             return true;
         }
@@ -75,7 +76,7 @@ fn ensure_single_instance_or_activate() -> bool {
             if let Ok(evt) = OpenEventW(
                 EVENT_MODIFY_STATE,
                 false,
-                w!("Local\\ClipasteWindowsActivateEvent"),
+                w!("Local\\ClipasteDesktopActivateEvent"),
             ) {
                 let _ = SetEvent(evt);
             }
@@ -89,7 +90,7 @@ fn spawn_activate_watcher(app: AppHandle) {
     std::thread::Builder::new()
         .name("clipaste-activate-watcher".to_string())
         .spawn(move || unsafe {
-            let Ok(evt) = CreateEventW(None, false, false, w!("Local\\ClipasteWindowsActivateEvent"))
+            let Ok(evt) = CreateEventW(None, false, false, w!("Local\\ClipasteDesktopActivateEvent"))
             else {
                 return;
             };
@@ -445,6 +446,17 @@ pub fn run() {
 
     let storage = Arc::new(Storage::open_default().expect("failed to initialize Clipaste storage"));
     let mut initial_settings = storage.get_settings();
+
+    // The legacy `ClipasteWindows` Run value must not survive a data migration, otherwise
+    // autostart keeps pointing at a value name this build never reads.
+    if matches!(
+        storage.data_dir_migration(),
+        DataDirMigration::Migrated { .. }
+    ) {
+        if let Err(e) = migrate_legacy_launch_at_login(initial_settings.launch_at_login) {
+            eprintln!("[clipaste] 更新开机自启注册表失败: {e}");
+        }
+    }
     if initial_settings.is_paused {
         initial_settings.is_paused = false;
         let _ = storage.save_settings(&initial_settings);
@@ -572,7 +584,7 @@ pub fn run() {
             let pause_item_handle = pause_item.clone();
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .tooltip("Clipaste Windows")
+                .tooltip("Clipaste")
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "toggle" => toggle_panel_internal(app, None),
                     "settings" => open_settings_internal(app),
@@ -654,5 +666,5 @@ pub fn run() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while running Clipaste Windows");
+        .expect("error while running Clipaste");
 }
