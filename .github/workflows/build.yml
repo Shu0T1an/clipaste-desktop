@@ -1,24 +1,26 @@
 name: Build
 
+# Post-merge verification and release builds.
+#
+# Runs only after a push to main, on a `v*` tag push, or manually. Pull requests
+# are covered by the fast CI gate in ci.yml; running this workflow on PRs was
+# what made every PR cost 10+ minutes.
+#
+# Release assets are produced by the tag-push path: building the tag creates the
+# release for that tag if it does not exist yet and attaches the installers.
+
 on:
   push:
     branches: [main]
     tags: ["v*"]
-  pull_request:
-    branches: [main]
-  release:
-    types: [published]
   workflow_dispatch:
 
 concurrency:
-  # `gh release create` on a tag produces two runs for the same refs/tags/vX.Y.Z
-  # (push for the tag, release for the published release). Without the event name in
-  # the group they share one concurrency slot, so the release run cancels the tag-push
-  # build (or is cancelled by it) and no artifacts ever reach the release.
+  # main and tag pushes must be allowed to finish so their artifacts exist, so
+  # nothing is cancelled here. The event name stays in the group because
+  # different events for the same ref should not share one slot.
   group: build-${{ github.event_name }}-${{ github.ref }}
-  # Only superseded pull request runs should be cancelled; main, tag and release runs
-  # must be allowed to finish so their artifacts exist.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -69,6 +71,19 @@ jobs:
       - name: Build frontend (tsc + vite)
         run: npm run build
 
+      - name: Check Rust (platform skeleton acceptance)
+        # Windows unit tests already gate every PR in ci.yml; on Linux only the
+        # platform skeleton needs to compile and pass its contract tests today.
+        if: matrix.platform == 'linux'
+        run: cargo check --manifest-path src-tauri/Cargo.toml
+
+      - name: Run Rust tests (platform skeleton acceptance)
+        # Contract v1.1 item 12 evidence: on Linux the skeleton tests assert that
+        # ClipboardWatch::start returns ErrorCode::Unsupported (no panic) and that
+        # paste_to_focus degrades to {pasted:false, copied:true, reason:unsupported}.
+        if: matrix.platform == 'linux'
+        run: cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
+
       - name: Build Tauri bundle
         # The Rust backend is still Win32-only (clipboard listener, SendInput paste,
         # Acrylic, registry autostart), so the Linux leg is allowed to fail until the
@@ -91,9 +106,24 @@ jobs:
             src-tauri/target/release/bundle/rpm/*.rpm
             src-tauri/target/release/bundle/appimage/*.AppImage
 
+  smoke-windows:
+    # The 5 minute hotkey smoke test stays out of the PR gate; it runs after the
+    # code reached main (and on manual dispatch), but not a second time for tags.
+    name: Windows smoke
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/heads/')
+    uses: Shu0T1an/qa-toolkit/.github/workflows/smoke-windows.yml@v1
+    with:
+      node-version: '20'
+      install-command: 'npm ci'
+      app-build-command: 'npm run tauri build -- --debug'
+      app-exe-path: 'src-tauri/target/debug/clipaste-desktop.exe'
+      smoke-script: 'tests/smoke/hotkey-smoke.ps1'
+
   release-assets:
     name: Attach bundles to release
-    if: github.event_name == 'release'
+    # Previously `release: published`; now the tag push is the only path that
+    # publishes, so a v* tag cannot spawn a second, competing build.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -104,10 +134,14 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Upload assets to the published release
+      - name: Upload assets to the release for this tag
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.release.tag_name }}
+          # Same tag as the release: an existing release is updated, a missing one
+          # is created for the tag (lightweight tags carry no message to use as
+          # notes, so GitHub generates them from the merged PRs).
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
           # upload-artifact keeps the lowest-common-ancestor layout of the uploaded
           # paths, so the downloaded tree is `artifacts/msi/…`, `artifacts/nsis/…`
           # (and `deb/…` etc. once Linux builds) rather than flat files. A non-recursive
@@ -124,7 +158,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="${{ github.event.release.tag_name }}"
+          tag="${{ github.ref_name }}"
           mapfile -t bundles < <(find artifacts -type f \
             \( -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) | sort)
           if [ "${#bundles[@]}" -eq 0 ]; then
