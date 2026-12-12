@@ -88,6 +88,11 @@ pub fn stop_key_watcher() {
     key_watcher::stop();
 }
 
+/// Candidates the last hotkey registration really tried, in order (V-F6).
+pub fn hotkey_candidates_tried() -> Vec<String> {
+    clipboard::hotkey_candidates_tried()
+}
+
 /// Show a fatal startup error in a native dialog (V-F4).
 pub fn fatal_error_dialog(title: &str, message: &str) {
     dialog::fatal_error_dialog(title, message);

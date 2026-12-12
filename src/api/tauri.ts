@@ -287,6 +287,14 @@ export async function updateSettings(settings: AppSettings): Promise<AppSettings
   return invoke<AppSettings>("update_settings", { settings });
 }
 
+/** Which global shortcut is really registered, plus a warning when none is. */
+export async function getHotkeyStatus(): Promise<HotkeyStatus> {
+  if (!isTauriRuntime()) {
+    return { registered: "Ctrl+Shift+V", warning: null, candidates: [] };
+  }
+  return invoke<HotkeyStatus>("get_hotkey_status");
+}
+
 /** Capability table of the running platform (M0: Windows is all `full`). */
 export async function getPlatformCapabilities(): Promise<PlatformCapabilities> {
   if (!isTauriRuntime()) {
@@ -357,6 +365,18 @@ export async function hideCurrentWindow(): Promise<void> {
   await getCurrentWindow().hide();
 }
 
+/** `get_hotkey_status()` (v1.2 V-F6): never claims an unregistered shortcut. */
+export interface HotkeyStatus {
+  registered: string | null;
+  warning: string | null;
+  candidates: string[];
+}
+
+export interface HotkeyUnavailablePayload {
+  message: string;
+  candidates: string[];
+}
+
 export interface CopyHintPayload {
   text: string;
   durationMs: number;
@@ -371,6 +391,7 @@ export async function subscribeEvents(handlers: {
   onPanelShown?: () => void;
   onPanelHidden?: () => void;
   onCopyHint?: (hint: CopyHintPayload) => void;
+  onHotkeyUnavailable?: (payload: HotkeyUnavailablePayload) => void;
   onSettingsOpened?: () => void;
 }): Promise<UnlistenFn[]> {
   if (!isTauriRuntime()) return [];
@@ -406,6 +427,12 @@ export async function subscribeEvents(handlers: {
   if (handlers.onCopyHint) {
     const fn = handlers.onCopyHint;
     subs.push(listen<CopyHintPayload>("panel:copy-hint", (e) => fn(e.payload)));
+  }
+  if (handlers.onHotkeyUnavailable) {
+    const fn = handlers.onHotkeyUnavailable;
+    subs.push(
+      listen<HotkeyUnavailablePayload>("hotkey:unavailable", (e) => fn(e.payload))
+    );
   }
   if (handlers.onSettingsOpened) {
     const fn = handlers.onSettingsOpened;

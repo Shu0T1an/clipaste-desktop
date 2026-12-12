@@ -379,6 +379,28 @@ body,
   cursor: pointer;
 }
 
+/* v1.2 V-F6: no global hotkey could be registered. Persistent, clickable
+   (opens Settings so the user can pick another combination). */
+.panel-hotkey-warning {
+  position: absolute;
+  top: 52px;
+  left: 16px;
+  max-width: 60%;
+  padding: 5px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 8px;
+  background: rgba(180, 83, 9, 0.94);
+  color: #ffffff;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: left;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.22);
+  z-index: 41;
+  cursor: pointer;
+}
+
 /* v1.2 V-F1: auto-paste-disabled feedback. Indigo token from
    design/tokens.css (`--accent-indigo: #4066D6`). */
 .panel-copy-hint {

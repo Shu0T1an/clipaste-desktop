@@ -56,6 +56,11 @@ pub fn start_key_watcher(_on_key: Box<dyn Fn() + Send + Sync>) -> bool {
 
 pub fn stop_key_watcher() {}
 
+/// Skeleton: no hotkey is ever registered, so nothing was tried (V-F6).
+pub fn hotkey_candidates_tried() -> Vec<String> {
+    Vec::new()
+}
+
 /// Skeleton: no native dialog, stderr is all we have.
 pub fn fatal_error_dialog(_title: &str, message: &str) {
     eprintln!("{message}");

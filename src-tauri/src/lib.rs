@@ -45,6 +45,29 @@ pub struct AppState {
     pub hint_until_ms: Arc<AtomicI64>,
     /// Bumped whenever a hint starts or is cancelled so stale timers are inert.
     pub hint_token: Arc<AtomicU64>,
+    /// V-F6: visible warning when no global hotkey could be registered.
+    pub hotkey_warning: Arc<Mutex<Option<String>>>,
+}
+
+/// `get_hotkey_status()` payload (V-F6: never claims an unregistered shortcut).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HotkeyStatus {
+    registered: Option<String>,
+    warning: Option<String>,
+    candidates: Vec<String>,
+}
+
+/// User-facing message when every hotkey candidate failed (V-F6).
+fn hotkey_unavailable_message(tried: &[String]) -> String {
+    if tried.is_empty() {
+        "当前平台没有可用的全局快捷键，请到「设置 → 快捷键」里检查。".to_string()
+    } else {
+        format!(
+            "全局快捷键注册失败：{} 均被其他程序占用，本次运行没有可用的呼出快捷键，请到「设置 → 快捷键」里换一个组合键。",
+            tried.join("、")
+        )
+    }
 }
 
 /// How long the "copied, press Ctrl+V" hint keeps the panel visible (v1.2 V-F1).
@@ -457,6 +480,16 @@ fn update_settings(
             .hotkey()
             .set_shortcut(&settings.hotkey)
             .map_err(|error| error.message)?;
+        // V-F6: after a successful (rollback-protected) rebind the status has to
+        // reflect what is really registered.
+        let registered = Platform.hotkey().current_shortcut();
+        if let Ok(mut guard) = state.hotkey_warning.lock() {
+            *guard = if registered.is_none() {
+                Some(hotkey_unavailable_message(&platform::hotkey_candidates_tried()))
+            } else {
+                None
+            };
+        }
     }
 
     // 2. Apply Launch at Login in the OS if changed
@@ -525,6 +558,17 @@ fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, String>
 #[tauri::command]
 fn get_platform_capabilities() -> CapabilitySet {
     platform::capabilities()
+}
+
+/// V-F6: the shortcut that is really registered plus a visible warning when
+/// nothing could be registered.
+#[tauri::command]
+fn get_hotkey_status(state: State<'_, AppState>) -> HotkeyStatus {
+    HotkeyStatus {
+        registered: Platform.hotkey().current_shortcut(),
+        warning: state.hotkey_warning.lock().ok().and_then(|guard| guard.clone()),
+        candidates: platform::hotkey_candidates_tried(),
+    }
 }
 
 #[tauri::command]
@@ -621,6 +665,7 @@ pub fn run() {
             panel_handle: Arc::new(AtomicIsize::new(0)),
             hint_until_ms: Arc::new(AtomicI64::new(0)),
             hint_token: Arc::new(AtomicU64::new(0)),
+            hotkey_warning: Arc::new(Mutex::new(None)),
         })
         .register_uri_scheme_protocol("clipaste", move |_ctx, request| {
             let path = request.uri().path().trim_start_matches('/');
@@ -656,6 +701,7 @@ pub fn run() {
             update_settings,
             get_storage_stats,
             get_platform_capabilities,
+            get_hotkey_status,
             open_data_dir,
             pick_ignored_app,
             open_settings,
@@ -830,6 +876,20 @@ pub fn run() {
                 .map(|current| current.hotkey.clone())
                 .unwrap_or_default();
             let effective_hotkey = Platform.hotkey().current_shortcut();
+            if effective_hotkey.is_none() {
+                // V-F6: nothing is registered, so nothing may be claimed. Tell
+                // the user instead of leaving a dead shortcut behind.
+                let tried = platform::hotkey_candidates_tried();
+                let message = hotkey_unavailable_message(&tried);
+                eprintln!("[clipaste] {message}");
+                if let Ok(mut guard) = state.hotkey_warning.lock() {
+                    *guard = Some(message.clone());
+                }
+                let _ = app_handle.emit("hotkey:unavailable", serde_json::json!({
+                    "message": message,
+                    "candidates": tried,
+                }));
+            }
             if let Some(next_hotkey) = hotkey_rewrite(&persisted_hotkey, effective_hotkey.as_deref())
             {
                 let snapshot = state

@@ -4,6 +4,7 @@ import {
   clearUnpinned,
   copyItem,
   deleteItem,
+  getHotkeyStatus,
   getResolvedTheme,
   getSettings,
   hidePanel,
@@ -77,6 +78,8 @@ export const App: React.FC = () => {
   // v1.2 V-F1: indigo "copied, press Ctrl+V" hint that keeps the panel visible
   // for a moment after the clipboard was written while auto-paste is off.
   const [copyHint, setCopyHint] = useState<string | null>(null);
+  // v1.2 V-F6: visible warning when no global hotkey could be registered.
+  const [hotkeyWarning, setHotkeyWarning] = useState<string | null>(null);
 
   const trackRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -127,6 +130,9 @@ export const App: React.FC = () => {
   // Initial load
   useEffect(() => {
     getSettings().then(setSettings).catch(console.error);
+    getHotkeyStatus()
+      .then((status) => setHotkeyWarning(status.warning))
+      .catch(console.error);
   }, []);
 
   // Reload whenever filter or search changes
@@ -161,6 +167,9 @@ export const App: React.FC = () => {
       },
       onPanelHidden: () => {
         if (active) setCopyHint(null);
+      },
+      onHotkeyUnavailable: (payload) => {
+        if (active) setHotkeyWarning(payload.message);
       },
       onCopyHint: (hint) => {
         if (active) setCopyHint(hint.text);
@@ -474,6 +483,18 @@ export const App: React.FC = () => {
         <div className="panel-copy-hint" role="status">
           {copyHint}
         </div>
+      )}
+
+      {hotkeyWarning && (
+        <button
+          type="button"
+          className="panel-hotkey-warning"
+          role="alert"
+          title="点击打开设置，换一个组合键"
+          onClick={() => void openSettingsWindow()}
+        >
+          {hotkeyWarning}
+        </button>
       )}
 
       <main className="card-track" ref={trackRef} onWheel={handleWheel}>
