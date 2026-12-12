@@ -79,7 +79,7 @@ npm run tauri build
 
 ### 持续集成
 
-CI 分两道闸：PR 上只跑 `CI`（`.github/workflows/ci.yml`）——前端 `npm run build`、**Windows 上的 Rust `cargo check` + `cargo test -p clipaste-desktop`**、以及 Playwright e2e，目标 4 分钟内出结果；合并到 `main` 或打 `v*` tag 后才跑 `Build`（`.github/workflows/build.yml`）——Windows 安装包、Ubuntu 骨架验收与 Windows 热键冒烟。只改 `**/*.md`、`docs/**`、`design/**`、`.gitignore` 的 PR 不触发 `CI`。
+CI 分两道闸：PR 上只跑 `CI`（`.github/workflows/ci.yml`）——前端 `npm run build`、**Windows 上的 Rust `cargo check` + `cargo test -p clipaste-desktop`**、以及 Playwright e2e，目标 4 分钟内出结果；合并到 `main` 或打 `v*` tag 后才跑 `Build`（`.github/workflows/build.yml`）——Windows 安装包、Ubuntu 骨架验收（跨平台 port 落地前允许失败）与 Windows 热键冒烟。只改 `**/*.md`、`docs/**`、`design/**`、`.gitignore` 的 PR 不触发 `CI`。
 
 Rust 步骤带 `swatinem/rust-cache`：首次运行（缓存未命中）要冷编译一遍 Rust 依赖，缓存命中后整个闸门通常是 1–2 分钟。
 
