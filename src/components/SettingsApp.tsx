@@ -186,13 +186,18 @@ function ShortcutRecorder({
         onClick={() => setRecording(true)}
         title="点击录制新快捷键（Esc 取消）"
       >
-        {recording
-          ? "请按下组合键…"
-          : tokens.map((k, idx) => (
-              <span key={idx} className="keycap">
-                {k === "Delete" ? "Del" : k}
-              </span>
-            ))}
+        {recording ? (
+          "请按下组合键…"
+        ) : tokens.length === 0 ? (
+          // v1.2 V-F6: nothing registered -> say so instead of an empty pill.
+          <span className="keycap-empty">未设置</span>
+        ) : (
+          tokens.map((k, idx) => (
+            <span key={idx} className="keycap">
+              {k === "Delete" ? "Del" : k}
+            </span>
+          ))
+        )}
       </button>
       <button
         type="button"

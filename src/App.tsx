@@ -507,7 +507,9 @@ export const App: React.FC = () => {
             <div className="empty-subtitle">
               {searchQuery
                 ? "试试更换关键词或切换顶部分类筛选"
-                : `在任意应用中复制文本、链接、图片或文件，按 ${settings.hotkey} 随时呼出`}
+                : settings.hotkey
+                  ? `在任意应用中复制文本、链接、图片或文件，按 ${settings.hotkey} 随时呼出`
+                  : "在任意应用中复制文本、链接、图片或文件，用托盘图标随时呼出"}
             </div>
           </div>
         ) : (

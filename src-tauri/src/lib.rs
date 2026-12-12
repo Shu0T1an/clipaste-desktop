@@ -178,17 +178,29 @@ fn build_ignored_set(apps: &[IgnoredApp]) -> HashSet<String> {
     set
 }
 
-/// v1.2 V-F2: which hotkey the persisted settings have to be rewritten to.
+/// v1.2 V-F2 + V-F6: which hotkey the persisted settings have to be rewritten to.
 ///
-/// `None` means the persisted value already matches what the platform really
-/// registered (or the platform reports no effective value at all).
-fn hotkey_rewrite(persisted: &str, effective: Option<&str>) -> Option<String> {
-    let effective = effective?.trim();
-    if effective.is_empty() || effective == persisted.trim() {
-        None
-    } else {
-        Some(effective.to_string())
+/// - a registered shortcut wins (the fallback case): persist it;
+/// - nothing registered but candidates *were* tried (all occupied): persist an
+///   empty value, so `get_settings` / the settings UI say "no shortcut" instead
+///   of showing a combination that does not work (QA's ①② must not lie);
+/// - no candidates at all (platform has no hotkey support): leave the setting.
+fn hotkey_rewrite(
+    persisted: &str,
+    effective: Option<&str>,
+    candidates: &[String],
+) -> Option<String> {
+    if let Some(effective) = effective {
+        let effective = effective.trim();
+        if effective.is_empty() || effective == persisted.trim() {
+            return None;
+        }
+        return Some(effective.to_string());
     }
+    if candidates.is_empty() || persisted.is_empty() {
+        return None;
+    }
+    Some(String::new())
 }
 
 fn resolve_dark_mode(theme: &str) -> bool {
@@ -876,21 +888,22 @@ pub fn run() {
                 .map(|current| current.hotkey.clone())
                 .unwrap_or_default();
             let effective_hotkey = Platform.hotkey().current_shortcut();
+            let tried_hotkeys = platform::hotkey_candidates_tried();
             if effective_hotkey.is_none() {
                 // V-F6: nothing is registered, so nothing may be claimed. Tell
                 // the user instead of leaving a dead shortcut behind.
-                let tried = platform::hotkey_candidates_tried();
-                let message = hotkey_unavailable_message(&tried);
+                let message = hotkey_unavailable_message(&tried_hotkeys);
                 eprintln!("[clipaste] {message}");
                 if let Ok(mut guard) = state.hotkey_warning.lock() {
                     *guard = Some(message.clone());
                 }
                 let _ = app_handle.emit("hotkey:unavailable", serde_json::json!({
                     "message": message,
-                    "candidates": tried,
+                    "candidates": tried_hotkeys,
                 }));
             }
-            if let Some(next_hotkey) = hotkey_rewrite(&persisted_hotkey, effective_hotkey.as_deref())
+            if let Some(next_hotkey) =
+                hotkey_rewrite(&persisted_hotkey, effective_hotkey.as_deref(), &tried_hotkeys)
             {
                 let snapshot = state
                     .settings
@@ -1037,15 +1050,37 @@ mod tests {
 
     #[test]
     fn hotkey_rewrite_follows_the_effective_shortcut() {
+        let tried = vec!["Ctrl+Shift+V".to_string(), "Ctrl+Alt+V".to_string()];
         // No fallback (persisted value is the one in use): nothing to write.
-        assert_eq!(hotkey_rewrite("Ctrl+Shift+V", Some("Ctrl+Shift+V")), None);
+        assert_eq!(
+            hotkey_rewrite("Ctrl+Shift+V", Some("Ctrl+Shift+V"), &tried),
+            None
+        );
         // Fallback happened: the persisted value must be corrected (V-F2).
         assert_eq!(
-            hotkey_rewrite("Ctrl+Shift+NotAKey", Some("Ctrl+Shift+V")),
+            hotkey_rewrite("Ctrl+Shift+NotAKey", Some("Ctrl+Shift+V"), &tried),
             Some("Ctrl+Shift+V".to_string())
         );
-        // Platform cannot tell: leave the persisted setting alone.
-        assert_eq!(hotkey_rewrite("Ctrl+Alt+P", None), None);
-        assert_eq!(hotkey_rewrite("Ctrl+Alt+P", Some("   ")), None);
+        // Blank effective value means "not registered".
+        assert_eq!(hotkey_rewrite("Ctrl+Alt+P", Some("   "), &tried), None);
+    }
+
+    #[test]
+    fn hotkey_rewrite_clears_a_shortcut_that_could_not_be_registered() {
+        let tried = vec![
+            "Ctrl+Shift+V".to_string(),
+            "Ctrl+Alt+V".to_string(),
+            "Alt+Shift+V".to_string(),
+        ];
+        // V-F6: all candidates failed -> settings must say "no shortcut",
+        // never a combination that does not work (QA evidence ①②).
+        assert_eq!(
+            hotkey_rewrite("Ctrl+Shift+V", None, &tried),
+            Some(String::new())
+        );
+        // Already empty: nothing to do.
+        assert_eq!(hotkey_rewrite("", None, &tried), None);
+        // Platform without hotkey support (skeleton): leave the setting alone.
+        assert_eq!(hotkey_rewrite("Ctrl+Shift+V", None, &[]), None);
     }
 }

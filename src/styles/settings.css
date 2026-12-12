@@ -676,3 +676,10 @@
   font-weight: 500;
   line-height: 1.5;
 }
+
+/* v1.2 V-F6: no shortcut registered — the recorder shows this instead of a blank pill. */
+.keycap-empty {
+  color: rgba(120, 113, 108, 0.9);
+  font-size: 11.5px;
+  font-weight: 500;
+}
