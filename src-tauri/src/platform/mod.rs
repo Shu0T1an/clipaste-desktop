@@ -22,21 +22,27 @@ pub mod types;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::capabilities;
+pub use windows::{
+    capabilities, fatal_error_dialog, restore_focus, start_key_watcher, stop_key_watcher,
+};
 #[cfg(target_os = "windows")]
 pub(crate) use windows::migrate_legacy_autostart;
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::capabilities;
+pub use macos::{
+    capabilities, fatal_error_dialog, restore_focus, start_key_watcher, stop_key_watcher,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::migrate_legacy_autostart;
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::capabilities;
+pub use linux::{
+    capabilities, fatal_error_dialog, restore_focus, start_key_watcher, stop_key_watcher,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::migrate_legacy_autostart;
 

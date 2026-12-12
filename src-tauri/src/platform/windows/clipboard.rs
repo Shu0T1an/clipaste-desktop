@@ -22,8 +22,8 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -271,6 +271,33 @@ pub fn set_global_hotkey(shortcut: &str) -> PlatformResult<()> {
     }
 }
 
+/// Whether a key-down belongs to the currently registered toggle shortcut.
+///
+/// The auto-paste-disabled hint (v1.2 V-F1) watches every key to dismiss itself,
+/// but a re-summon must be handled by `WM_HOTKEY` (toggle) instead of being
+/// treated as "the user typed something".
+pub fn is_toggle_hotkey(vk: u32) -> bool {
+    let Some(current) = CURRENT_HOTKEY.get() else {
+        return false;
+    };
+    let Ok(guard) = current.lock() else {
+        return false;
+    };
+    let (mods, current_vk) = *guard;
+    if vk != current_vk {
+        return false;
+    }
+
+    let is_down = |key: VIRTUAL_KEY| unsafe { (GetAsyncKeyState(key.0 as i32) as u16 & 0x8000) != 0 };
+    let need_ctrl = (mods.0 & MOD_CONTROL.0) != 0;
+    let need_shift = (mods.0 & MOD_SHIFT.0) != 0;
+    let need_alt = (mods.0 & MOD_ALT.0) != 0;
+
+    (!need_ctrl || is_down(VK_CONTROL))
+        && (!need_shift || is_down(VK_SHIFT))
+        && (!need_alt || is_down(VK_MENU))
+}
+
 /// Whether the message-only listener window (and therefore the hotkey) is live.
 pub fn listener_is_running() -> bool {
     LISTENER_HWND.load(Ordering::SeqCst) != 0
@@ -302,6 +329,10 @@ pub fn start_clipboard_and_hotkey_thread(ctx: WatchContext) -> Result<(), String
     let (init_mods, init_vk) =
         parse_hotkey(&initial_hotkey).unwrap_or((MOD_CONTROL | MOD_SHIFT, b'V' as u32));
     let _ = CURRENT_HOTKEY.set(Mutex::new((init_mods, init_vk)));
+
+    // Contract v1.2 (V-F2): the caller has to know which shortcut really won
+    // right after `start` returns, so the persisted setting can be corrected.
+    let (effective_tx, effective_rx) = mpsc::channel::<String>();
 
     // Initialize sequence baseline so we don't duplicate pre-existing noise on boot unless desired
     LAST_PROCESSED_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
@@ -389,6 +420,13 @@ pub fn start_clipboard_and_hotkey_thread(ctx: WatchContext) -> Result<(), String
                 }
             }
 
+            let effective = effective_hotkey()
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .unwrap_or_else(|| initial_hotkey.clone());
+            let _ = effective_tx.send(effective);
+
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -402,6 +440,11 @@ pub fn start_clipboard_and_hotkey_thread(ctx: WatchContext) -> Result<(), String
             CoUninitialize();
         })
         .map_err(|e| format!("spawn clipboard thread: {e}"))?;
+
+    // Wait (bounded) until the thread published the shortcut it really
+    // registered; ignoring the timeout only means `current_shortcut()` answers
+    // with the desired value for a moment.
+    let _ = effective_rx.recv_timeout(Duration::from_millis(800));
 
     Ok(())
 }

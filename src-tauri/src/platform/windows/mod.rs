@@ -8,12 +8,15 @@
 
 mod app_icon;
 mod clipboard;
+mod dialog;
+mod key_watcher;
 mod paste;
 mod system;
 mod vibrancy;
 mod window_pos;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tauri::WebviewWindow;
 use windows::Win32::Foundation::HWND;
@@ -59,6 +62,35 @@ fn window_handle(window: &WebviewWindow) -> Option<ForegroundHandle> {
         .hwnd()
         .ok()
         .map(|hwnd| ForegroundHandle(hwnd.0 as isize))
+}
+
+/// Hand the keyboard back to `target` while the panel stays visible (V-F1).
+pub fn restore_focus(target: Option<ForegroundHandle>) -> bool {
+    paste::restore_foreground(target.map(|handle| handle.0).unwrap_or(0))
+}
+
+/// Observe real (non-injected) key presses while the copy hint is visible (V-F1).
+///
+/// The hook never consumes the key, so the user's Ctrl+V still reaches the
+/// target application. Returns `false` when the hook could not be installed.
+pub fn start_key_watcher(on_key: Box<dyn Fn() + Send + Sync>) -> bool {
+    let callback: Arc<dyn Fn() + Send + Sync> = Arc::from(on_key);
+    key_watcher::start(Arc::new(move |vk: u32| {
+        if clipboard::is_toggle_hotkey(vk) {
+            // Re-summoning the panel is a toggle, handled by WM_HOTKEY.
+            return;
+        }
+        callback();
+    }))
+}
+
+pub fn stop_key_watcher() {
+    key_watcher::stop();
+}
+
+/// Show a fatal startup error in a native dialog (V-F4).
+pub fn fatal_error_dialog(title: &str, message: &str) {
+    dialog::fatal_error_dialog(title, message);
 }
 
 pub fn capabilities() -> CapabilitySet {

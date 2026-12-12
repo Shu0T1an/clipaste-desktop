@@ -379,6 +379,26 @@ body,
   cursor: pointer;
 }
 
+/* v1.2 V-F1: auto-paste-disabled feedback. Indigo token from
+   design/tokens.css (`--accent-indigo: #4066D6`). */
+.panel-copy-hint {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 7px 18px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(64, 102, 214, 0.94);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  box-shadow: 0 8px 22px rgba(31, 54, 122, 0.32);
+  z-index: 42;
+  pointer-events: none;
+}
+
 .panel-notice {
   position: absolute;
   top: 48px;

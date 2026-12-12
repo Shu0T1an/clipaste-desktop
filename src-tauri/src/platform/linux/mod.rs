@@ -45,6 +45,23 @@ pub fn migrate_legacy_autostart(_enabled: bool) -> PlatformResult<()> {
     Ok(())
 }
 
+/// Skeleton: there is no way to hand focus to an arbitrary window yet (M1).
+pub fn restore_focus(_target: Option<ForegroundHandle>) -> bool {
+    false
+}
+
+/// Skeleton: no low level key hook yet, the hint simply expires on its timer.
+pub fn start_key_watcher(_on_key: Box<dyn Fn() + Send + Sync>) -> bool {
+    false
+}
+
+pub fn stop_key_watcher() {}
+
+/// Skeleton: no native dialog, stderr is all we have.
+pub fn fatal_error_dialog(_title: &str, message: &str) {
+    eprintln!("{message}");
+}
+
 pub fn capabilities() -> CapabilitySet {
     CapabilitySet {
         clipboard_watch: Support::None {

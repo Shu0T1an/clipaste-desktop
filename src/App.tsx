@@ -74,6 +74,9 @@ export const App: React.FC = () => {
   const [searchExpanded, setSearchExpanded] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [notice, setNotice] = useState<string | null>(null);
+  // v1.2 V-F1: indigo "copied, press Ctrl+V" hint that keeps the panel visible
+  // for a moment after the clipboard was written while auto-paste is off.
+  const [copyHint, setCopyHint] = useState<string | null>(null);
 
   const trackRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -156,8 +159,15 @@ export const App: React.FC = () => {
       onSettingsChanged: (next) => {
         if (active) setSettings(next);
       },
+      onPanelHidden: () => {
+        if (active) setCopyHint(null);
+      },
+      onCopyHint: (hint) => {
+        if (active) setCopyHint(hint.text);
+      },
       onPanelShown: () => {
         if (!active) return;
+        setCopyHint(null);
         const s = settingsRef.current;
         if (s.clearSearchOnOpen) {
           setSearchQuery("");
@@ -201,7 +211,10 @@ export const App: React.FC = () => {
     async (id: string, plainText = false) => {
       try {
         const res = await pasteItem(id, plainText);
-        if (res.message) {
+        if (res.reason === "autoPasteDisabled") {
+          // v1.2 V-F1: the indigo copy hint (panel:copy-hint) is the feedback
+          // here, a second toast would stack two messages.
+        } else if (res.message) {
           showNotice(res.message);
         } else if (res.reason) {
           showNotice(pasteReasonHint(res.reason));
@@ -397,6 +410,24 @@ export const App: React.FC = () => {
     handleDelete,
   ]);
 
+  // v1.2 V-F1: while the hint is visible, any key/Esc/click dismisses it at
+  // once (the backend key watcher covers keys that go to the target app).
+  useEffect(() => {
+    if (!copyHint) return;
+    const dismiss = () => {
+      setCopyHint(null);
+      void hidePanel(true);
+    };
+    const onKeyDown = () => dismiss();
+    const onPointerDown = () => dismiss();
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [copyHint]);
+
   // Map vertical mouse wheel to smooth horizontal card scrolling
   const handleWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
     const el = trackRef.current;
@@ -436,6 +467,12 @@ export const App: React.FC = () => {
       {notice && (
         <div className="panel-notice" role="status">
           {notice}
+        </div>
+      )}
+
+      {copyHint && (
+        <div className="panel-copy-hint" role="status">
+          {copyHint}
         </div>
       )}
 

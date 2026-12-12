@@ -6,8 +6,10 @@ mod storage;
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
@@ -38,6 +40,103 @@ pub struct AppState {
     pub previous_handle: Arc<AtomicIsize>,
     /// Opaque handle of our own panel window (0 until it is first shown).
     pub panel_handle: Arc<AtomicIsize>,
+    /// Deadline (epoch ms) of the "copied, press Ctrl+V" hint; 0 = inactive.
+    /// v1.2 V-F1: while this is active the panel stays visible but unfocused.
+    pub hint_until_ms: Arc<AtomicI64>,
+    /// Bumped whenever a hint starts or is cancelled so stale timers are inert.
+    pub hint_token: Arc<AtomicU64>,
+}
+
+/// How long the "copied, press Ctrl+V" hint keeps the panel visible (v1.2 V-F1).
+const COPY_HINT_DURATION_MS: i64 = 900;
+
+/// Hint text of the auto-paste-disabled flow, per platform key symbol.
+fn copy_hint_text() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "已复制，请按 ⌘V 粘贴"
+    } else {
+        "已复制，请按 Ctrl+V 粘贴"
+    }
+}
+
+fn hint_active(state: &AppState) -> bool {
+    let until = state.hint_until_ms.load(Ordering::SeqCst);
+    until != 0 && Utc::now().timestamp_millis() < until
+}
+
+/// Cancel a pending hint (any hide path, any new summon).
+fn clear_copy_hint(state: &AppState) {
+    state.hint_until_ms.store(0, Ordering::SeqCst);
+    state.hint_token.fetch_add(1, Ordering::SeqCst);
+    platform::stop_key_watcher();
+}
+
+/// Start the grace window *before* the focus is handed to the target window, so
+/// the panel's own `Focused(false)` auto-hide stands down for the duration.
+fn begin_copy_hint_grace(state: &AppState) -> u64 {
+    let token = state.hint_token.fetch_add(1, Ordering::SeqCst) + 1;
+    let until = Utc::now().timestamp_millis() + COPY_HINT_DURATION_MS;
+    state.hint_until_ms.store(until, Ordering::SeqCst);
+    token
+}
+
+/// v1.2 V-F1: keep the panel visible for `COPY_HINT_DURATION_MS` while the
+/// target app owns the keyboard. Any real key press, a click (which focuses the
+/// panel) or a re-summon hides it immediately; the timer is only a safety net.
+fn publish_copy_hint(app: &AppHandle, state: &AppState, token: u64) {
+    let _ = app.emit(
+        "panel:copy-hint",
+        serde_json::json!({
+            "text": copy_hint_text(),
+            "durationMs": COPY_HINT_DURATION_MS,
+        }),
+    );
+
+    let key_token = Arc::clone(&state.hint_token);
+    let key_app = app.clone();
+    let watching = platform::start_key_watcher(Box::new(move || {
+        if key_token.load(Ordering::SeqCst) == token {
+            let handle = key_app.clone();
+            let _ = key_app.run_on_main_thread(move || {
+                if handle
+                    .state::<AppState>()
+                    .hint_until_ms
+                    .load(Ordering::SeqCst)
+                    != 0
+                {
+                    hide_panel_internal(&handle, true);
+                }
+            });
+        }
+    }));
+    if !watching {
+        eprintln!("[clipaste] 当前平台无法监听按键，复制提示将只等 900ms 自动隐藏");
+    }
+
+    let timer_token = Arc::clone(&state.hint_token);
+    let timer_app = app.clone();
+    std::thread::Builder::new()
+        .name("clipaste-copy-hint".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(
+                COPY_HINT_DURATION_MS as u64,
+            ));
+            if timer_token.load(Ordering::SeqCst) != token {
+                return;
+            }
+            let handle = timer_app.clone();
+            let _ = timer_app.run_on_main_thread(move || {
+                if handle
+                    .state::<AppState>()
+                    .hint_until_ms
+                    .load(Ordering::SeqCst)
+                    != 0
+                {
+                    hide_panel_internal(&handle, true);
+                }
+            });
+        })
+        .ok();
 }
 
 fn build_ignored_set(apps: &[IgnoredApp]) -> HashSet<String> {
@@ -56,6 +155,19 @@ fn build_ignored_set(apps: &[IgnoredApp]) -> HashSet<String> {
     set
 }
 
+/// v1.2 V-F2: which hotkey the persisted settings have to be rewritten to.
+///
+/// `None` means the persisted value already matches what the platform really
+/// registered (or the platform reports no effective value at all).
+fn hotkey_rewrite(persisted: &str, effective: Option<&str>) -> Option<String> {
+    let effective = effective?.trim();
+    if effective.is_empty() || effective == persisted.trim() {
+        None
+    } else {
+        Some(effective.to_string())
+    }
+}
+
 fn resolve_dark_mode(theme: &str) -> bool {
     match theme {
         "dark" => true,
@@ -72,6 +184,8 @@ fn window_handle_of(window: &tauri::WebviewWindow) -> Option<ForegroundHandle> {
 
 pub(crate) fn show_panel_internal(app: &AppHandle, captured_fg: Option<ForegroundHandle>) {
     let state = app.state::<AppState>();
+    // A new summon always starts clean: no stacked copy hints.
+    clear_copy_hint(&state);
 
     // Remember which app should receive the paste target. Validity is decided
     // here, not in the platform layer: the platform only reports the raw
@@ -131,6 +245,8 @@ fn hide_panel_internal(app: &AppHandle, force: bool) {
     if !force && state.pinned.load(Ordering::Relaxed) {
         return;
     }
+    // v1.2 V-F1: every hide path cancels the pending copy hint.
+    clear_copy_hint(&state);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
         Platform.placement().hide_panel(&window);
@@ -141,7 +257,7 @@ fn hide_panel_internal(app: &AppHandle, force: bool) {
 
 fn toggle_panel_internal(app: &AppHandle, captured_fg: Option<ForegroundHandle>) {
     let state = app.state::<AppState>();
-    if state.panel_visible.load(Ordering::SeqCst) {
+    if state.panel_visible.load(Ordering::SeqCst) || hint_active(&state) {
         hide_panel_internal(app, true);
     } else {
         show_panel_internal(app, captured_fg);
@@ -210,13 +326,25 @@ fn paste_item(
     } else {
         Some(ForegroundHandle(target))
     };
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.hide();
-    }
-    state.panel_visible.store(false, Ordering::SeqCst);
-    let _ = app.emit("panel:hidden", ());
 
     if !auto_paste {
+        // v1.2 V-F1: instead of hiding at once, hand the keyboard back to the
+        // target app, keep the panel visible for 900ms and show the copy hint.
+        // Falls back to the old immediate hide when there is no target window
+        // to give the focus to (nothing could receive the user's Ctrl+V).
+        let grace_state = app.state::<AppState>();
+        let hint_token = begin_copy_hint_grace(&grace_state);
+        if platform::restore_focus(target) {
+            publish_copy_hint(&app, &grace_state, hint_token);
+        } else {
+            eprintln!("[clipaste] 无法把焦点交还目标窗口，复制提示改为直接隐藏面板");
+            clear_copy_hint(&grace_state);
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.hide();
+            }
+            state.panel_visible.store(false, Ordering::SeqCst);
+            let _ = app.emit("panel:hidden", ());
+        }
         return Ok(PasteResult {
             pasted: false,
             copied: true,
@@ -225,6 +353,12 @@ fn paste_item(
             reason: Some(PasteReason::AutoPasteDisabled),
         });
     }
+
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    state.panel_visible.store(false, Ordering::SeqCst);
+    let _ = app.emit("panel:hidden", ());
 
     Ok(Platform.paste().paste_to_focus(None, target))
 }
@@ -464,7 +598,16 @@ pub fn run() {
     let setup_paused = Arc::clone(&paused);
     let setup_ignored = Arc::clone(&ignored_exes);
 
-    tauri::Builder::default()
+    // Kept for the startup-failure log (V-F4): the storage itself moves into
+    // the managed state below.
+    let data_dir_for_log = storage.data_dir().to_path_buf();
+    install_panic_hook(&data_dir_for_log);
+
+    // v1.2 V-F4: Tauri panics internally when WebView2 cannot be created
+    // (`WebView2 error: WindowsError(HRESULT(0x8007139F))`). Catch it so the
+    // user gets a readable message plus a log path instead of a backtrace.
+    let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tauri::Builder::default()
         .manage(AppState {
             storage,
             settings: Mutex::new(initial_settings),
@@ -476,6 +619,8 @@ pub fn run() {
             last_shown_ms: Arc::new(AtomicI64::new(0)),
             previous_handle: Arc::new(AtomicIsize::new(0)),
             panel_handle: Arc::new(AtomicIsize::new(0)),
+            hint_until_ms: Arc::new(AtomicI64::new(0)),
+            hint_token: Arc::new(AtomicU64::new(0)),
         })
         .register_uri_scheme_protocol("clipaste", move |_ctx, request| {
             let path = request.uri().path().trim_start_matches('/');
@@ -519,9 +664,23 @@ pub fn run() {
         ])
         .on_window_event(|window, event| match window.label() {
             "main" => match event {
+                WindowEvent::Focused(true) => {
+                    // v1.2 V-F1: clicking the panel during the copy hint
+                    // dismisses it immediately.
+                    let app = window.app_handle();
+                    let state = app.state::<AppState>();
+                    if hint_active(&state) {
+                        hide_panel_internal(app, true);
+                    }
+                }
                 WindowEvent::Focused(false) => {
                     let app = window.app_handle();
                     let state = app.state::<AppState>();
+                    // The hint hands the focus to the target app on purpose;
+                    // its own timer owns the hide in that case.
+                    if hint_active(&state) {
+                        return;
+                    }
                     let elapsed =
                         Utc::now().timestamp_millis() - state.last_shown_ms.load(Ordering::SeqCst);
                     if elapsed > 300 {
@@ -660,10 +819,173 @@ pub fn run() {
                 })
                 .map_err(|error| error.message)?;
 
+            // v1.2 V-F2: when the platform had to fall back to the default
+            // shortcut (invalid or conflicting persisted value), write the
+            // effective value back so `get_settings` and the settings window
+            // never show a shortcut that is not the one in use.
+            let state = app.state::<AppState>();
+            let persisted_hotkey = state
+                .settings
+                .lock()
+                .map(|current| current.hotkey.clone())
+                .unwrap_or_default();
+            let effective_hotkey = Platform.hotkey().current_shortcut();
+            if let Some(next_hotkey) = hotkey_rewrite(&persisted_hotkey, effective_hotkey.as_deref())
+            {
+                let snapshot = state
+                    .settings
+                    .lock()
+                    .map(|mut current| {
+                        current.hotkey = next_hotkey;
+                        current.clone()
+                    })
+                    .unwrap_or_default();
+                if let Err(error) = setup_storage.save_settings(&snapshot) {
+                    eprintln!("[clipaste] 保存回退后的快捷键失败: {error}");
+                }
+                if let Ok(mut guard) = state.settings.lock() {
+                    *guard = snapshot.clone();
+                }
+                let _ = app_handle.emit("settings:changed", snapshot);
+            }
+
             show_panel_internal(&app_handle, None);
 
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while running Clipaste");
+    }));
+
+    let failure = match run_result {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(format!("{error}")),
+        Err(payload) => Some(panic_payload_message(payload.as_ref())),
+    };
+
+    if let Some(detail) = failure {
+        report_startup_failure(&detail, &data_dir_for_log);
+        std::process::exit(1);
+    }
+}
+
+/// Directory the fatal-startup log is written under (known to the panic hook).
+static PANIC_LOG_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "未知内部错误".to_string()
+    }
+}
+
+/// v1.2 V-F4: replace the default panic output (backtrace soup, invisible in a
+/// windowed build) with one readable line that also lands in `logs/panic.log`.
+fn install_panic_hook(data_dir: &Path) {
+    let _ = PANIC_LOG_DIR.set(data_dir.to_path_buf());
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|location| location.to_string())
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let line = format!(
+            "[clipaste] 内部错误：{}（位置 {location}）",
+            panic_payload_message(info.payload())
+        );
+        eprintln!("{line}");
+        if let Some(dir) = PANIC_LOG_DIR.get() {
+            let log_dir = dir.join("logs");
+            let _ = fs::create_dir_all(&log_dir);
+            if let Ok(mut file) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_dir.join("panic.log"))
+            {
+                let _ = writeln!(file, "[{}] {line}", Utc::now().to_rfc3339());
+            }
+        }
+    }));
+}
+
+/// Surface a fatal startup failure readably and leave a log the user can send
+/// us (v1.2 V-F4).
+fn report_startup_failure(detail: &str, data_dir: &Path) {
+    let log_dir = data_dir.join("logs");
+    let log_path = log_dir.join("startup-error.log");
+    let log_body = format!(
+        "[{}] Clipaste 启动失败\n\
+         error: {detail}\n\
+         os: {}\n\
+         exe: {}\n\
+         webview2_additional_args: {:?}\n",
+        Utc::now().to_rfc3339(),
+        std::env::consts::OS,
+        std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "<unknown>".to_string()),
+        std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok(),
+    );
+    if let Err(write_error) =
+        fs::create_dir_all(&log_dir).and_then(|_| fs::write(&log_path, log_body))
+    {
+        eprintln!("[clipaste] 写入启动失败日志失败: {write_error}");
+    }
+
+    let log_path_display = log_path.display();
+    let lower = detail.to_ascii_lowercase();
+    let looks_like_webview = lower.contains("webview") || lower.contains("wry") || detail.contains("0x8007");
+    let message = if looks_like_webview {
+        format!(
+            "无法启动内置浏览器组件（WebView2），请安装或修复 Microsoft Edge WebView2 Runtime。\n\n\
+             错误详情：{detail}\n\n\
+             日志文件（请把它贴给开发者）：{log_path_display}"
+        )
+    } else {
+        format!(
+            "Clipaste 启动失败，请重试或重新安装。\n\n\
+             错误详情：{detail}\n\n\
+             日志文件（请把它贴给开发者）：{log_path_display}"
+        )
+    };
+
+    eprintln!("[clipaste] {message}");
+    platform::fatal_error_dialog("Clipaste 启动失败", &message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_hint_text_uses_the_platform_key_symbol() {
+        let text = copy_hint_text();
+        assert!(text.starts_with("已复制，请按 "), "unexpected copy hint: {text}");
+        if cfg!(target_os = "macos") {
+            assert!(text.contains('⌘'), "macOS hint must use ⌘V: {text}");
+            assert!(!text.contains("Ctrl"), "macOS hint must not say Ctrl: {text}");
+        } else {
+            assert!(text.contains("Ctrl+V"), "Windows/Linux hint must use Ctrl+V: {text}");
+        }
+    }
+
+    #[test]
+    fn copy_hint_window_is_900ms() {
+        assert_eq!(COPY_HINT_DURATION_MS, 900);
+    }
+
+    #[test]
+    fn hotkey_rewrite_follows_the_effective_shortcut() {
+        // No fallback (persisted value is the one in use): nothing to write.
+        assert_eq!(hotkey_rewrite("Ctrl+Shift+V", Some("Ctrl+Shift+V")), None);
+        // Fallback happened: the persisted value must be corrected (V-F2).
+        assert_eq!(
+            hotkey_rewrite("Ctrl+Shift+NotAKey", Some("Ctrl+Shift+V")),
+            Some("Ctrl+Shift+V".to_string())
+        );
+        // Platform cannot tell: leave the persisted setting alone.
+        assert_eq!(hotkey_rewrite("Ctrl+Alt+P", None), None);
+        assert_eq!(hotkey_rewrite("Ctrl+Alt+P", Some("   ")), None);
+    }
 }

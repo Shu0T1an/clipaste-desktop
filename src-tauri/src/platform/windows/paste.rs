@@ -1,13 +1,15 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, TRUE};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, IsWindow, SetForegroundWindow, ShowWindow, SW_HIDE,
+    GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, ShowWindow,
+    SW_HIDE,
 };
 
 use crate::models::PasteResult;
@@ -83,6 +85,54 @@ fn send_ctrl_v() -> bool {
     unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
 }
 
+/// Bring `target_hwnd` back to the foreground without injecting any key (v1.2 V-F1).
+///
+/// The auto-paste-disabled hint keeps the panel visible while the target app owns
+/// the keyboard, so the user's own Ctrl+V lands in the target application.
+/// Returns whether the target really received the foreground.
+pub fn restore_foreground(target_hwnd_raw: isize) -> bool {
+    let target_hwnd = HWND(target_hwnd_raw as *mut std::ffi::c_void);
+    unsafe {
+        if target_hwnd.0.is_null() || !IsWindow(target_hwnd).as_bool() {
+            return false;
+        }
+        if GetForegroundWindow() == target_hwnd {
+            return true;
+        }
+
+        // Moving the foreground *away* from our own visible panel can be refused
+        // by the shell; attaching to the foreground thread's input queue lifts
+        // that restriction (the panel stays visible the whole time).
+        let foreground = GetForegroundWindow();
+        let mut foreground_tid = 0u32;
+        if !foreground.0.is_null() {
+            foreground_tid = GetWindowThreadProcessId(foreground, None);
+        }
+        let current_tid = GetCurrentThreadId();
+        let attached = foreground_tid != 0
+            && foreground_tid != current_tid
+            && AttachThreadInput(current_tid, foreground_tid, TRUE).as_bool();
+
+        let _ = SetForegroundWindow(target_hwnd);
+        let deadline = Instant::now() + Duration::from_millis(220);
+        let mut focused = false;
+        while Instant::now() < deadline {
+            if GetForegroundWindow() == target_hwnd {
+                focused = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+            let _ = SetForegroundWindow(target_hwnd);
+        }
+
+        if attached {
+            let _ = AttachThreadInput(current_tid, foreground_tid, false);
+        }
+
+        focused
+    }
+}
+
 /// Hide our panel, restore foreground focus to `target_hwnd`, verify it actually received focus,
 /// and synthesize `Ctrl+V`. If focus cannot be safely restored (e.g., elevated admin window),
 /// leaves the content on the clipboard and returns a friendly fallback notice.
@@ -105,20 +155,7 @@ pub fn hide_restore_and_paste(panel_hwnd_raw: isize, target_hwnd_raw: isize) -> 
         }
 
         // Request foreground focus back to the previous app
-        let _ = SetForegroundWindow(target_hwnd);
-
-        let deadline = Instant::now() + Duration::from_millis(220);
-        let mut focused = false;
-        while Instant::now() < deadline {
-            if GetForegroundWindow() == target_hwnd {
-                focused = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(15));
-            let _ = SetForegroundWindow(target_hwnd);
-        }
-
-        if !focused {
+        if !restore_foreground(target_hwnd_raw) {
             return PasteResult {
                 pasted: false,
                 copied: true,

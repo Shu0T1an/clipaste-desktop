@@ -357,6 +357,11 @@ export async function hideCurrentWindow(): Promise<void> {
   await getCurrentWindow().hide();
 }
 
+export interface CopyHintPayload {
+  text: string;
+  durationMs: number;
+}
+
 export async function subscribeEvents(handlers: {
   onNewItem?: (item: ClipboardItem) => void;
   onUpdatedItem?: (item: ClipboardItem) => void;
@@ -364,6 +369,8 @@ export async function subscribeEvents(handlers: {
   onCleared?: () => void;
   onSettingsChanged?: (settings: AppSettings) => void;
   onPanelShown?: () => void;
+  onPanelHidden?: () => void;
+  onCopyHint?: (hint: CopyHintPayload) => void;
   onSettingsOpened?: () => void;
 }): Promise<UnlistenFn[]> {
   if (!isTauriRuntime()) return [];
@@ -391,6 +398,14 @@ export async function subscribeEvents(handlers: {
   if (handlers.onPanelShown) {
     const fn = handlers.onPanelShown;
     subs.push(listen("panel:shown", () => fn()));
+  }
+  if (handlers.onPanelHidden) {
+    const fn = handlers.onPanelHidden;
+    subs.push(listen("panel:hidden", () => fn()));
+  }
+  if (handlers.onCopyHint) {
+    const fn = handlers.onCopyHint;
+    subs.push(listen<CopyHintPayload>("panel:copy-hint", (e) => fn(e.payload)));
   }
   if (handlers.onSettingsOpened) {
     const fn = handlers.onSettingsOpened;
