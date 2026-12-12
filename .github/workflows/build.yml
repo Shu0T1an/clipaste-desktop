@@ -74,7 +74,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: clipaste-${{ matrix.platform }}
-          if-no-files-found: warn
+          # Windows must produce installers (red build if it silently does not); the
+          # Linux leg legitimately produces nothing until the cross-platform port
+          # lands and is tolerated by the tauri build step above.
+          if-no-files-found: ${{ matrix.platform == 'windows' && 'error' || 'warn' }}
           path: |
             src-tauri/target/release/bundle/msi/*.msi
             src-tauri/target/release/bundle/nsis/*.exe
@@ -99,5 +102,41 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.release.tag_name }}
-          files: artifacts/*
-          fail_on_unmatched_files: false
+          # upload-artifact keeps the lowest-common-ancestor layout of the uploaded
+          # paths, so the downloaded tree is `artifacts/msi/…`, `artifacts/nsis/…`
+          # (and `deb/…` etc. once Linux builds) rather than flat files. A non-recursive
+          # `artifacts/*` only matched those directories, which is why v0.1.0 ended up
+          # with no attached assets while this job stayed green. One brace pattern keeps
+          # fail_on_unmatched_files meaningful: it fails when nothing matched at all,
+          # without going red for Linux-only formats that today cannot exist yet.
+          files: artifacts/**/*.{msi,exe,deb,rpm,AppImage}
+          fail_on_unmatched_files: true
+
+      - name: Verify the release carries the bundles
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.release.tag_name }}"
+          mapfile -t bundles < <(find artifacts -type f \
+            \( -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) | sort)
+          if [ "${#bundles[@]}" -eq 0 ]; then
+            echo "::error::no installer artifacts were downloaded for $tag, so nothing could be attached"
+            exit 1
+          fi
+          assets="$(gh release view "$tag" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')"
+          echo "Assets currently on $tag:"
+          printf '%s\n' "$assets"
+          missing=0
+          for file in "${bundles[@]}"; do
+            name="$(basename "$file")"
+            if ! printf '%s\n' "$assets" | grep -Fxq "$name"; then
+              echo "::error::$name was built but is missing from release $tag"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Verified ${#bundles[@]} installer asset(s) on $tag"
