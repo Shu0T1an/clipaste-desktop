@@ -165,6 +165,18 @@ pub struct StorageStats {
     pub favorite_count: usize,
     pub attachment_bytes: u64,
     pub data_dir: String,
+    /// Present when the legacy data directory was migrated (or could not be migrated).
+    pub data_dir_notice: Option<DataDirNotice>,
+}
+
+/// One-off hint shown in the Settings window after a data-directory migration attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataDirNotice {
+    /// "migrated" | "fallback"
+    pub kind: String,
+    pub message: String,
+    pub legacy_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,12 +1,13 @@
 [package]
-name = "clipaste-windows"
+name = "clipaste-desktop"
 version = "0.1.0"
-description = "Clipaste for Windows - Fast native clipboard manager"
+description = "Clipaste - Fast native cross-platform clipboard manager"
 authors = ["ts"]
+license = "MIT"
 edition = "2021"
 
 [lib]
-name = "clipaste_windows_lib"
+name = "clipaste_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

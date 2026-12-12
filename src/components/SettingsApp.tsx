@@ -808,7 +808,7 @@ export const SettingsApp: React.FC = () => {
                   <div className="setting-row">
                     <div>
                       <div className="row-label">数据库与附件目录</div>
-                      <div className="row-sub">{stats?.dataDir || "%LOCALAPPDATA%\\ClipasteWindows\\"}</div>
+                      <div className="row-sub">{stats?.dataDir || "%LOCALAPPDATA%\\Clipaste\\"}</div>
                     </div>
                     <button
                       type="button"
@@ -819,6 +819,16 @@ export const SettingsApp: React.FC = () => {
                       <span>打开文件夹</span>
                     </button>
                   </div>
+                  {stats?.dataDirNotice ? (
+                    <div
+                      className={`settings-status-banner${
+                        stats.dataDirNotice.kind === "fallback" ? " error" : ""
+                      }`}
+                      style={{ margin: "4px 0 10px" }}
+                    >
+                      {stats.dataDirNotice.message}
+                    </div>
+                  ) : null}
                   <div className="setting-row">
                     <span className="row-label">当前已存储数据量</span>
                     <span className="row-sub" style={{ fontSize: 12.5 }}>
@@ -847,8 +857,8 @@ export const SettingsApp: React.FC = () => {
               <div className="about-hero">
                 <div className="about-logo">P</div>
                 <div style={{ flex: 1 }}>
-                  <div style={{ fontSize: 16, fontWeight: 700 }}>Clipaste for Windows</div>
-                  <div className="row-sub">版本 v0.1.0 · 基于 Tauri 2 + React + Rust</div>
+                  <div style={{ fontSize: 16, fontWeight: 700 }}>Clipaste</div>
+                  <div className="row-sub">Windows 版 · 版本 v0.1.0 · 基于 Tauri 2 + React + Rust</div>
                 </div>
               </div>
 
@@ -858,7 +868,7 @@ export const SettingsApp: React.FC = () => {
                   <div className="setting-row">
                     <span className="row-label">开源协议</span>
                     <span className="row-sub" style={{ fontSize: 12.5 }}>
-                      GPL-3.0 License
+                      MIT License
                     </span>
                   </div>
                   <div className="setting-row">

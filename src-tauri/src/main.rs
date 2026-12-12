@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    clipaste_windows_lib::run()
+    clipaste_desktop_lib::run()
 }
