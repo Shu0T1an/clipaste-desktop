@@ -21,14 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::classifier::compute_hash;
 use crate::dominant_color::extract_dominant_color_hex;
-
-#[derive(Debug, Clone)]
-pub struct SourceAppInfo {
-    pub app_name: Option<String>,
-    pub exe_path: Option<String>,
-    pub icon_file: Option<String>,
-    pub dominant_color_hex: Option<String>,
-}
+use crate::platform::types::SourceAppInfo;
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, (Option<String>, Option<String>)>>> =
     OnceLock::new();
@@ -104,12 +97,7 @@ pub fn extract_source_app_info(hwnd: HWND, icons_dir: &Path) -> SourceAppInfo {
     let exe_path = match query_exe_path_from_hwnd(hwnd) {
         Some(p) => p,
         None => {
-            return SourceAppInfo {
-                app_name: None,
-                exe_path: None,
-                icon_file: None,
-                dominant_color_hex: None,
-            }
+            return SourceAppInfo::empty();
         }
     };
 
@@ -119,7 +107,7 @@ pub fn extract_source_app_info(hwnd: HWND, icons_dir: &Path) -> SourceAppInfo {
         if let Some((icon_file, color_hex)) = guard.get(&exe_path) {
             return SourceAppInfo {
                 app_name,
-                exe_path: Some(exe_path),
+                app_id: Some(exe_path),
                 icon_file: icon_file.clone(),
                 dominant_color_hex: color_hex.clone(),
             };
@@ -158,7 +146,7 @@ pub fn extract_source_app_info(hwnd: HWND, icons_dir: &Path) -> SourceAppInfo {
 
     SourceAppInfo {
         app_name,
-        exe_path: Some(exe_path),
+        app_id: Some(exe_path),
         icon_file,
         dominant_color_hex,
     }

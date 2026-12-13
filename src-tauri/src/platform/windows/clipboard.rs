@@ -1,9 +1,8 @@
-use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -17,31 +16,136 @@ use windows::Win32::System::DataExchange::{
     RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    PostMessageW, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW, KillTimer,
+    PostMessageW, PostThreadMessageW, RegisterClassW, SetTimer, TranslateMessage, HWND_MESSAGE, MSG,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_QUIT, WM_TIMER,
+    WNDCLASSW,
 };
 
 use crate::classifier::{classify_text, compute_hash, make_text_preview};
 use crate::models::{ClipboardItem, ContentType, NewClipboardItem};
-use crate::platform::app_icon::extract_source_app_info;
+use crate::platform::hotkey_recovery::{HotkeyRecovery, HOTKEY_RETRY_INTERVAL_MS};
+use crate::platform::types::{
+    ErrorCode, ForegroundHandle, MonitorEvent, PlatformError, PlatformResult, WatchContext,
+};
+
+use super::app_icon::extract_source_app_info;
 
 const HOTKEY_TOGGLE_ID: i32 = 1;
 const WM_APP_REBIND_HOTKEY: u32 = WM_APP + 1;
+/// `SetTimer` id of the self-heal tick (V-F6): fires only while every hotkey
+/// candidate is occupied, i.e. when the app has no usable summon shortcut.
+const HOTKEY_RETRY_TIMER_ID: usize = 2;
+
+/// Shortcut used when the persisted setting is missing or unparseable.
+const DEFAULT_HOTKEY: &str = "Ctrl+Shift+V";
+/// Further combinations tried (in order) when the requested one cannot be
+/// registered (V-F6). Every candidate is *really* registered before it is
+/// accepted, and only a successful one may ever be reported as effective.
+const FALLBACK_HOTKEYS: [&str; 2] = ["Ctrl+Alt+V", "Alt+Shift+V"];
 
 static LAST_SELF_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
 static LAST_PROCESSED_SEQ: AtomicU32 = AtomicU32::new(0);
 static LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
+static LISTENER_TID: AtomicU32 = AtomicU32::new(0);
+/// The shortcut that should be active (persisted setting), independent of
+/// whether the listener thread already exists.
+static DESIRED_HOTKEY: OnceLock<Mutex<String>> = OnceLock::new();
+/// The shortcut that is really registered on the listener thread. `None` means
+/// nothing is registered (V-F6): a value only ever lands here after
+/// `RegisterHotKey` succeeded, so `current_shortcut()` can never claim a
+/// combination that does not work.
+static EFFECTIVE_HOTKEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+/// The candidates the last `start` really tried, in order (for the UI hint).
+static TRIED_HOTKEYS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+/// The pending self-heal episode: armed only when every candidate was occupied
+/// at startup, disarmed as soon as one really registers (V-F6).
+static RETRY_STATE: OnceLock<Mutex<Option<HotkeyRecovery>>> = OnceLock::new();
+/// Callback the app layer installs to learn about a self-healed shortcut
+/// (`None` before `set_hotkey_recovery_hook` runs).
+type RecoveryHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+static HOTKEY_RECOVERY_HOOK: OnceLock<Mutex<Option<RecoveryHook>>> = OnceLock::new();
+
+fn retry_state() -> &'static Mutex<Option<HotkeyRecovery>> {
+    RETRY_STATE.get_or_init(|| Mutex::new(None))
+}
+
+fn recovery_hook() -> &'static Mutex<Option<RecoveryHook>> {
+    HOTKEY_RECOVERY_HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Install the callback the listener thread calls when an occupied hotkey heals
+/// itself (V-F6 self-heal). Called once from the app layer at startup.
+pub fn set_hotkey_recovery_hook(hook: Box<dyn Fn(&str) + Send + Sync>) {
+    let hook: RecoveryHook = Arc::from(hook);
+    if let Ok(mut guard) = recovery_hook().lock() {
+        *guard = Some(hook);
+    }
+}
+
+fn notify_hotkey_recovered(shortcut: &str) {
+    let hook = recovery_hook().lock().ok().and_then(|guard| guard.clone());
+    if let Some(hook) = hook {
+        hook(shortcut);
+    }
+}
+
+fn desired_hotkey() -> &'static Mutex<String> {
+    DESIRED_HOTKEY.get_or_init(|| Mutex::new(DEFAULT_HOTKEY.to_string()))
+}
+
+fn effective_hotkey() -> &'static Mutex<Option<String>> {
+    EFFECTIVE_HOTKEY.get_or_init(|| Mutex::new(None))
+}
+
+fn tried_hotkeys() -> &'static Mutex<Vec<String>> {
+    TRIED_HOTKEYS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// The candidate list the listener thread has to try, in order (V-F6).
+///
+/// The requested shortcut comes first, then the platform default, then the
+/// fallbacks; duplicates and blanks are dropped, so the list always contains at
+/// least three distinct candidates for the default settings.
+fn hotkey_candidates(initial: Option<&str>, persisted: &str) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push = |value: &str| {
+        let value = value.trim();
+        if !value.is_empty() && !candidates.iter().any(|existing| existing == value) {
+            candidates.push(value.to_string());
+        }
+    };
+
+    match initial {
+        Some(value) => push(value),
+        None => push(persisted),
+    }
+    push(DEFAULT_HOTKEY);
+    for fallback in FALLBACK_HOTKEYS {
+        push(fallback);
+    }
+    candidates
+}
+
+/// Candidates tried by the last `start` (empty before the first start).
+pub fn hotkey_candidates_tried() -> Vec<String> {
+    tried_hotkeys()
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
+}
+
 static CURRENT_HOTKEY: OnceLock<Mutex<(HOT_KEY_MODIFIERS, u32)>> = OnceLock::new();
 static PENDING_REBIND_TX: OnceLock<Mutex<Option<mpsc::Sender<Result<(), String>>>>> =
     OnceLock::new();
@@ -71,19 +175,7 @@ fn fmt_can_include_history() -> u32 {
         .get_or_init(|| unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) })
 }
 
-pub enum MonitorEvent {
-    NewItem(NewClipboardItem),
-    HotkeyPressed { foreground_hwnd: isize },
-}
-
-struct ListenerContext {
-    paused: Arc<AtomicBool>,
-    ignored_exes: Arc<RwLock<HashSet<String>>>,
-    icons_dir: std::path::PathBuf,
-    callback: Box<dyn Fn(MonitorEvent) + Send + Sync>,
-}
-
-static LISTENER_CTX: OnceLock<ListenerContext> = OnceLock::new();
+static LISTENER_CTX: OnceLock<WatchContext> = OnceLock::new();
 
 /// Parse a human shortcut like `"Ctrl+Shift+V"` into `(HOT_KEY_MODIFIERS, vk)`.
 pub fn parse_hotkey(shortcut: &str) -> Result<(HOT_KEY_MODIFIERS, u32), String> {
@@ -185,26 +277,140 @@ pub fn rebind_global_hotkey(shortcut: &str) -> Result<(), String> {
         .unwrap_or_else(|_| Err("热键重绑定超时".to_string()))
 }
 
+/// The shortcut that is really registered right now (V-F6).
+///
+/// `None` when nothing is registered — before the listener thread ran, when all
+/// candidates failed, or while a rebind is rolled back. A value is only ever
+/// reported after `RegisterHotKey` actually succeeded, so it always matches
+/// what the user experiences when pressing the keys.
+pub fn current_global_hotkey() -> Option<String> {
+    effective_hotkey()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+/// Set the global toggle shortcut.
+///
+/// Before the listener thread exists this only records the desired shortcut
+/// (`start_clipboard_and_hotkey_thread` applies it); afterwards it rebinds live
+/// and rolls back to the previous working hotkey on conflict.
+pub fn set_global_hotkey(shortcut: &str) -> PlatformResult<()> {
+    parse_hotkey(shortcut).map_err(PlatformError::internal)?;
+
+    let hwnd_raw = LISTENER_HWND.load(Ordering::SeqCst);
+    if hwnd_raw == 0 {
+        if let Ok(mut guard) = desired_hotkey().lock() {
+            *guard = shortcut.trim().to_string();
+        }
+        return Ok(());
+    }
+
+    match rebind_global_hotkey(shortcut) {
+        Ok(()) => {
+            let applied = shortcut.trim().to_string();
+            if let Ok(mut guard) = desired_hotkey().lock() {
+                *guard = applied.clone();
+            }
+            if let Ok(mut guard) = effective_hotkey().lock() {
+                *guard = Some(applied);
+            }
+            Ok(())
+        }
+        Err(message) => {
+            let code = if message.contains("占用") {
+                ErrorCode::Busy
+            } else {
+                ErrorCode::Internal
+            };
+            Err(PlatformError::new(code, message))
+        }
+    }
+}
+
+/// Whether a key-down belongs to the currently registered toggle shortcut.
+///
+/// The auto-paste-disabled hint (v1.2 V-F1) watches every key to dismiss itself,
+/// but a re-summon must be handled by `WM_HOTKEY` (toggle) instead of being
+/// treated as "the user typed something".
+pub fn is_toggle_hotkey(vk: u32) -> bool {
+    let Some(current) = CURRENT_HOTKEY.get() else {
+        return false;
+    };
+    let Ok(guard) = current.lock() else {
+        return false;
+    };
+    let (mods, current_vk) = *guard;
+    if vk != current_vk {
+        return false;
+    }
+
+    let is_down = |key: VIRTUAL_KEY| unsafe { (GetAsyncKeyState(key.0 as i32) as u16 & 0x8000) != 0 };
+    let need_ctrl = (mods.0 & MOD_CONTROL.0) != 0;
+    let need_shift = (mods.0 & MOD_SHIFT.0) != 0;
+    let need_alt = (mods.0 & MOD_ALT.0) != 0;
+
+    (!need_ctrl || is_down(VK_CONTROL))
+        && (!need_shift || is_down(VK_SHIFT))
+        && (!need_alt || is_down(VK_MENU))
+}
+
+/// Whether the message-only listener window (and therefore the hotkey) is live.
+pub fn listener_is_running() -> bool {
+    LISTENER_HWND.load(Ordering::SeqCst) != 0
+}
+
+/// Ask the listener thread to leave its message loop (idempotent).
+pub fn stop_clipboard_and_hotkey_thread() {
+    let tid = LISTENER_TID.load(Ordering::SeqCst);
+    if tid != 0 {
+        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+    // V-F6: nothing is registered any more, so nothing may be reported.
+    if let Ok(mut guard) = effective_hotkey().lock() {
+        *guard = None;
+    }
+}
+
 /// Start the dedicated Win32 message-only window thread that listens to:
 /// 1. `WM_CLIPBOARDUPDATE` (event-driven system clipboard monitoring)
 /// 2. `WM_HOTKEY` (global toggle shortcut)
-pub fn start_clipboard_and_hotkey_thread(
-    paused: Arc<AtomicBool>,
-    ignored_exes: Arc<RwLock<HashSet<String>>>,
-    initial_hotkey: String,
-    icons_dir: std::path::PathBuf,
-    on_event: impl Fn(MonitorEvent) + Send + Sync + 'static,
-) -> Result<(), String> {
-    let _ = LISTENER_CTX.set(ListenerContext {
-        paused,
-        ignored_exes,
-        icons_dir,
-        callback: Box::new(on_event),
-    });
-
+pub fn start_clipboard_and_hotkey_thread(ctx: WatchContext) -> Result<(), String> {
+    let persisted = desired_hotkey()
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_else(|_| DEFAULT_HOTKEY.to_string());
+    let candidates = hotkey_candidates(ctx.initial_shortcut.as_deref(), &persisted);
+    let initial_hotkey = candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_HOTKEY.to_string());
     let (init_mods, init_vk) =
         parse_hotkey(&initial_hotkey).unwrap_or((MOD_CONTROL | MOD_SHIFT, b'V' as u32));
+    if parse_hotkey(&initial_hotkey).is_err() {
+        eprintln!("[clipaste] 请求的全局快捷键 {initial_hotkey} 无法解析，按候选列表继续尝试");
+    }
+
+    // Every candidate is tried for real; nothing is published as effective
+    // before `RegisterHotKey` succeeded (V-F6).
+    if let Ok(mut guard) = tried_hotkeys().lock() {
+        *guard = candidates.clone();
+    }
+    if let Ok(mut guard) = effective_hotkey().lock() {
+        *guard = None;
+    }
+    // A new start supersedes any self-heal episode of a previous one.
+    if let Ok(mut guard) = retry_state().lock() {
+        *guard = None;
+    }
+    let _ = LISTENER_CTX.set(ctx);
+
     let _ = CURRENT_HOTKEY.set(Mutex::new((init_mods, init_vk)));
+
+    // Contract v1.2 (V-F2): the caller has to know which shortcut really won
+    // right after `start` returns, so the persisted setting can be corrected.
+    // `None` = nothing could be registered (V-F6).
+    let (effective_tx, effective_rx) = mpsc::channel::<Option<String>>();
 
     // Initialize sequence baseline so we don't duplicate pre-existing noise on boot unless desired
     LAST_PROCESSED_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
@@ -212,6 +418,7 @@ pub fn start_clipboard_and_hotkey_thread(
     thread::Builder::new()
         .name("clipaste-win32-monitor".to_string())
         .spawn(move || unsafe {
+            LISTENER_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let hinstance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
             let class_name = w!("ClipasteMessageWindow");
@@ -239,18 +446,74 @@ pub fn start_clipboard_and_hotkey_thread(
                 None,
             ) {
                 Ok(h) => h,
-                Err(_) => return,
+                Err(_) => {
+                    LISTENER_TID.store(0, Ordering::SeqCst);
+                    CoUninitialize();
+                    return;
+                }
             };
 
             LISTENER_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
             let _ = AddClipboardFormatListener(hwnd);
 
-            let _ = RegisterHotKey(
-                hwnd,
-                HOTKEY_TOGGLE_ID,
-                init_mods | MOD_NOREPEAT,
-                init_vk,
-            );
+            // V-F6: try the candidates one by one with a real registration and
+            // log each outcome. Only a successful candidate becomes effective.
+            let mut registered: Option<String> = None;
+            for candidate in &candidates {
+                let parsed = parse_hotkey(candidate);
+                let (mods, vk) = match parsed {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        eprintln!(
+                            "[clipaste] 全局快捷键候选 {candidate} 无法解析（{error}），尝试下一个候选"
+                        );
+                        continue;
+                    }
+                };
+                if RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, mods | MOD_NOREPEAT, vk).is_ok() {
+                    if let Some(current) = CURRENT_HOTKEY.get() {
+                        if let Ok(mut guard) = current.lock() {
+                            *guard = (mods, vk);
+                        }
+                    }
+                    eprintln!("[clipaste] 全局快捷键候选 {candidate} 注册成功，正式生效");
+                    registered = Some(candidate.clone());
+                    break;
+                }
+                eprintln!(
+                    "[clipaste] 全局快捷键候选 {candidate} 注册失败（可能被其他程序占用），尝试下一个候选"
+                );
+            }
+
+            if registered.is_none() {
+                eprintln!(
+                    "[clipaste] 所有候选全局快捷键都注册失败，本次运行没有可用的呼出快捷键（请到设置里更换组合键）"
+                );
+                // V-F6 self-heal: a program that only *temporarily* occupies the
+                // keys must not disable the app until the next restart. Arm the
+                // same candidate table on a ~2s timer; the tick below registers
+                // for real and only logs the state change (recovered), never the
+                // individual failed attempts.
+                if let Ok(mut guard) = retry_state().lock() {
+                    *guard = Some(HotkeyRecovery::new(candidates.clone()));
+                }
+                if SetTimer(
+                    hwnd,
+                    HOTKEY_RETRY_TIMER_ID,
+                    HOTKEY_RETRY_INTERVAL_MS as u32,
+                    None,
+                ) != 0
+                {
+                    eprintln!(
+                        "[clipaste] 无可用热键：每 {}s 按同一候选表重试一次，占用解除后会自动恢复（无需重启）",
+                        HOTKEY_RETRY_INTERVAL_MS / 1000
+                    );
+                }
+            }
+            if let Ok(mut guard) = effective_hotkey().lock() {
+                *guard = registered.clone();
+            }
+            let _ = effective_tx.send(registered);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -259,11 +522,22 @@ pub fn start_clipboard_and_hotkey_thread(
             }
 
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+            stop_hotkey_retry(hwnd);
             let _ = RemoveClipboardFormatListener(hwnd);
             LISTENER_HWND.store(0, Ordering::SeqCst);
+            LISTENER_TID.store(0, Ordering::SeqCst);
+            // V-F6: the hotkey dies with the message window.
+            if let Ok(mut guard) = effective_hotkey().lock() {
+                *guard = None;
+            }
             CoUninitialize();
         })
         .map_err(|e| format!("spawn clipboard thread: {e}"))?;
+
+    // Wait (bounded) until the thread published the shortcut it really
+    // registered; ignoring the timeout only means `current_shortcut()` answers
+    // with the desired value for a moment.
+    let _ = effective_rx.recv_timeout(Duration::from_millis(800));
 
     Ok(())
 }
@@ -282,11 +556,22 @@ unsafe extern "system" fn message_wnd_proc(
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
                 let fg = GetForegroundWindow().0 as isize;
+                let foreground = if fg == 0 {
+                    None
+                } else {
+                    Some(ForegroundHandle(fg))
+                };
                 if let Some(ctx) = LISTENER_CTX.get() {
-                    (ctx.callback)(MonitorEvent::HotkeyPressed {
-                        foreground_hwnd: fg,
-                    });
+                    (ctx.on_event)(MonitorEvent::HotkeyPressed { foreground });
                 }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            // V-F6 self-heal tick: still no usable shortcut after every
+            // candidate was occupied -> try the same table again.
+            if wparam.0 == HOTKEY_RETRY_TIMER_ID {
+                retry_occupied_hotkeys(hwnd);
             }
             LRESULT(0)
         }
@@ -302,6 +587,8 @@ unsafe extern "system" fn message_wnd_proc(
                         *guard = (new_mods, new_vk);
                     }
                 }
+                // A working shortcut makes any self-heal episode moot.
+                stop_hotkey_retry(hwnd);
                 Ok(())
             } else {
                 // Restore previous working hotkey if new one conflicts
@@ -328,6 +615,82 @@ unsafe extern "system" fn message_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// One self-heal round while every candidate is (or was) occupied.
+///
+/// Runs on the listener thread, so `RegisterHotKey` targets the same message
+/// window and `HOTKEY_TOGGLE_ID` as the startup path — the shortcut that wins
+/// here behaves exactly like one registered at startup. Only a *real* success is
+/// published as effective; failed rounds are silent (the startup line already
+/// says the app has no usable hotkey) and only the state change is logged.
+unsafe fn retry_occupied_hotkeys(hwnd: HWND) {
+    // Something works again (a rebind or an earlier tick): stop healing.
+    if effective_hotkey()
+        .lock()
+        .map(|guard| guard.is_some())
+        .unwrap_or(false)
+    {
+        let _ = KillTimer(hwnd, HOTKEY_RETRY_TIMER_ID);
+        return;
+    }
+
+    // Take the episode out of the mutex instead of holding the lock across
+    // `RegisterHotKey`, so the tick can never block a status query.
+    let Some(state_lock) = RETRY_STATE.get() else {
+        return;
+    };
+    let mut state = match state_lock.lock().map(|mut guard| guard.take()) {
+        Ok(Some(state)) => state,
+        Ok(None) => return,
+        Err(_) => return,
+    };
+
+    let mut winner: Option<(String, HOT_KEY_MODIFIERS, u32)> = None;
+    let _ = state.retry_round(&mut |candidate: &str| {
+        let Ok((mods, vk)) = parse_hotkey(candidate) else {
+            return false;
+        };
+        if RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, mods | MOD_NOREPEAT, vk).is_ok() {
+            winner = Some((candidate.to_string(), mods, vk));
+            true
+        } else {
+            false
+        }
+    });
+
+    if let Some((shortcut, mods, vk)) = winner {
+        if let Some(current) = CURRENT_HOTKEY.get() {
+            if let Ok(mut guard) = current.lock() {
+                *guard = (mods, vk);
+            }
+        }
+        if let Ok(mut guard) = effective_hotkey().lock() {
+            *guard = Some(shortcut.clone());
+        }
+        let _ = KillTimer(hwnd, HOTKEY_RETRY_TIMER_ID);
+        eprintln!(
+            "[clipaste] 全局快捷键 {shortcut} 已自愈：占用已解除，正式生效（第 {} 次重试成功）",
+            state.rounds()
+        );
+        notify_hotkey_recovered(&shortcut);
+        return;
+    }
+
+    // Still occupied: keep the episode armed for the next tick (silently).
+    if let Ok(mut guard) = state_lock.lock() {
+        *guard = Some(state);
+    }
+}
+
+/// Stop the self-heal timer and forget the pending episode.
+unsafe fn stop_hotkey_retry(hwnd: HWND) {
+    let _ = KillTimer(hwnd, HOTKEY_RETRY_TIMER_ID);
+    if let Some(lock) = RETRY_STATE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
     }
 }
 
@@ -359,7 +722,7 @@ fn handle_clipboard_update() {
         match read_current_clipboard(&ctx.icons_dir) {
             Ok(Some(item)) => {
                 LAST_PROCESSED_SEQ.store(seq, Ordering::SeqCst);
-                (ctx.callback)(MonitorEvent::NewItem(item));
+                (ctx.on_event)(MonitorEvent::NewItem(item));
                 return;
             }
             Ok(None) => {
@@ -445,8 +808,8 @@ unsafe fn read_clipboard_locked(icons_dir: &Path) -> Result<Option<NewClipboardI
     let source_info = extract_source_app_info(source_hwnd, icons_dir);
 
     // 2.5 Check user-configured Ignored Apps list
-    if let (Some(exe), Some(ctx)) = (source_info.exe_path.as_deref(), LISTENER_CTX.get()) {
-        if let Ok(ignored) = ctx.ignored_exes.read() {
+    if let (Some(exe), Some(ctx)) = (source_info.app_id.as_deref(), LISTENER_CTX.get()) {
+        if let Ok(ignored) = ctx.ignored_apps.read() {
             if !ignored.is_empty() {
                 let exe_lower = exe.to_ascii_lowercase();
                 let name_lower = Path::new(&exe_lower)
@@ -482,7 +845,7 @@ unsafe fn read_clipboard_locked(icons_dir: &Path) -> Result<Option<NewClipboardI
                     image_height: None,
                     file_paths: paths,
                     source_app_name: source_info.app_name,
-                    source_exe_path: source_info.exe_path,
+                    source_exe_path: source_info.app_id,
                     source_icon_file: source_info.icon_file,
                     dominant_color_hex: source_info.dominant_color_hex,
                 }));
@@ -503,7 +866,7 @@ unsafe fn read_clipboard_locked(icons_dir: &Path) -> Result<Option<NewClipboardI
             image_height: Some(height),
             file_paths: vec![],
             source_app_name: source_info.app_name,
-            source_exe_path: source_info.exe_path,
+            source_exe_path: source_info.app_id,
             source_icon_file: source_info.icon_file,
             dominant_color_hex: source_info.dominant_color_hex,
         }));
@@ -526,7 +889,7 @@ unsafe fn read_clipboard_locked(icons_dir: &Path) -> Result<Option<NewClipboardI
                     image_height: None,
                     file_paths: vec![],
                     source_app_name: source_info.app_name,
-                    source_exe_path: source_info.exe_path,
+                    source_exe_path: source_info.app_id,
                     source_icon_file: source_info.icon_file,
                     dominant_color_hex: source_info.dominant_color_hex,
                 }));
@@ -806,6 +1169,71 @@ mod tests {
 
         assert!(parse_hotkey("Win+V").is_err());
         assert!(parse_hotkey("V").is_err());
+    }
+
+    #[test]
+    fn hotkey_candidates_are_tried_in_order_without_duplicates() {
+        // V-F6: the requested value first, then >= 2 more real fallbacks.
+        let candidates = hotkey_candidates(Some("Alt+Shift+V"), "Ctrl+Shift+NotAKey");
+        assert_eq!(candidates.first().map(String::as_str), Some("Alt+Shift+V"));
+        assert!(candidates.len() >= 3, "need at least 3 candidates: {candidates:?}");
+        assert!(candidates.contains(&DEFAULT_HOTKEY.to_string()));
+        assert!(candidates.contains(&"Ctrl+Alt+V".to_string()));
+
+        // An unparseable request is still tried first (so its failure is logged)
+        // and never replaces the fallbacks.
+        let invalid = hotkey_candidates(Some("Ctrl+Shift+NotAKey"), "Ctrl+Shift+NotAKey");
+        assert_eq!(
+            invalid.first().map(String::as_str),
+            Some("Ctrl+Shift+NotAKey")
+        );
+        assert!(invalid.contains(&DEFAULT_HOTKEY.to_string()));
+
+        // No duplicate candidates when the request already is the default.
+        let same = hotkey_candidates(Some(DEFAULT_HOTKEY), DEFAULT_HOTKEY);
+        assert_eq!(
+            same.iter().filter(|value| value.as_str() == DEFAULT_HOTKEY).count(),
+            1,
+            "{same:?}"
+        );
+
+        // Blank / missing input still yields the full fallback chain.
+        let blank = hotkey_candidates(None, "   ");
+        assert!(blank.len() >= 3, "{blank:?}");
+        assert_eq!(blank.first().map(String::as_str), Some(DEFAULT_HOTKEY));
+
+        // Acceptance line 3: once an unusable persisted value was cleared (the
+        // V-F6 end state is an empty value), the next start builds its table from
+        // the same fixed candidates, so the string that could not be registered
+        // cannot be read back and replayed.
+        let cleared = hotkey_candidates(None, "");
+        assert_eq!(cleared.first().map(String::as_str), Some(DEFAULT_HOTKEY));
+        assert!(
+            !cleared.iter().any(|value| value.contains("NotAKey")),
+            "a cleared persisted value must not re-introduce the rejected string: {cleared:?}"
+        );
+        assert_eq!(
+            cleared,
+            vec![
+                DEFAULT_HOTKEY.to_string(),
+                FALLBACK_HOTKEYS[0].to_string(),
+                FALLBACK_HOTKEYS[1].to_string()
+            ],
+            "a cleared persisted value must yield exactly the fixed candidate table"
+        );
+    }
+
+    #[test]
+    fn current_shortcut_only_reports_registered_hotkeys() {
+        // V-F6: nothing registered -> None (no "looks available" lie) ...
+        *effective_hotkey().lock().unwrap() = None;
+        assert_eq!(current_global_hotkey(), None);
+
+        // ... and a registered value is reported verbatim.
+        *effective_hotkey().lock().unwrap() = Some("Ctrl+Shift+V".to_string());
+        assert_eq!(current_global_hotkey(), Some("Ctrl+Shift+V".to_string()));
+
+        *effective_hotkey().lock().unwrap() = None;
     }
 
     #[test]

@@ -28,7 +28,10 @@ const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
 /// Apply native Windows Acrylic frosted glass + sharp edge-to-edge bottom dock corners.
-pub fn apply_acrylic(hwnd: HWND, dark_mode: bool) {
+///
+/// Returns whether the acrylic accent policy was actually applied (Windows 10
+/// without `SetWindowCompositionAttribute` falls back to a solid color).
+pub fn apply_acrylic(hwnd: HWND, dark_mode: bool) -> bool {
     // 0xAABBGGRR
     // Light: translucent cool frost over wallpaper
     // Dark: deep charcoal translucent acrylic
@@ -63,7 +66,10 @@ pub fn apply_acrylic(hwnd: HWND, dark_mode: bool) {
                     cb_data: std::mem::size_of::<AccentPolicy>(),
                 };
                 let _ = func(hwnd, &mut data);
+                return true;
             }
         }
     }
+
+    false
 }

@@ -8,15 +8,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
 };
 
-const HORIZONTAL_PANEL_HEIGHT_DIP: f64 = 320.0;
+use crate::platform::types::{ForegroundHandle, PanelRect};
 
-#[derive(Debug, Clone, Copy)]
-pub struct PanelRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
+const HORIZONTAL_PANEL_HEIGHT_DIP: f64 = 320.0;
 
 /// Compute bottom-docked work-area rect on the monitor containing the mouse cursor (DPI-aware).
 pub fn compute_horizontal_panel_rect() -> PanelRect {
@@ -56,13 +50,23 @@ pub fn compute_horizontal_panel_rect() -> PanelRect {
     }
 }
 
-pub fn get_foreground_hwnd_raw() -> isize {
-    unsafe { GetForegroundWindow().0 as isize }
+/// The foreground window, `None` only when the system reports no foreground
+/// window at all.
+///
+/// This deliberately answers a pure fact. Whether that handle is a *valid*
+/// paste target (not our own panel, not zero) is business logic owned by the
+/// app layer, which knows its panel handle via `window_handle`.
+pub fn foreground_handle() -> Option<ForegroundHandle> {
+    let raw = unsafe { GetForegroundWindow().0 as isize };
+    if raw == 0 {
+        None
+    } else {
+        Some(ForegroundHandle(raw))
+    }
 }
 
 /// Position the panel flush at the bottom of the cursor's screen, show it, and give it focus.
-pub fn show_bottom_panel(hwnd: HWND) {
-    let rect = compute_horizontal_panel_rect();
+pub fn show_panel_at(hwnd: HWND, rect: PanelRect) {
     unsafe {
         let _ = SetWindowPos(
             hwnd,

@@ -241,10 +241,9 @@ pub struct Storage {
 
 impl Storage {
     pub fn open_default() -> Result<Self, String> {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir());
-        Self::open_with_base(base)
+        // Per-OS base directory (`%LOCALAPPDATA%` on Windows) lives in the
+        // platform layer; the Windows location is unchanged by M0.
+        Self::open_with_base(crate::platform::data_dir())
     }
 
     /// Resolve + migrate the data directory, then open SQLite (in that order).
