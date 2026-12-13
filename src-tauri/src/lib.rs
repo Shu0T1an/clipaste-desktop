@@ -223,6 +223,45 @@ fn hotkey_rewrite(
     Some(String::new())
 }
 
+/// The one write-back line of a startup: the value that was rejected and the
+/// value that took over, both in the same line (acceptance line 1).
+///
+/// Printed only where `hotkey_rewrite` actually rewrites the persisted value and
+/// the save succeeded, so it is never emitted for a shortcut that is already
+/// correct (acceptance line 2) and never more than once per startup (line 4).
+fn hotkey_rewrite_log(persisted: &str, next: &str) -> String {
+    if next.trim().is_empty() {
+        format!(
+            "[clipaste] 全局快捷键 {persisted} 无法解析或被占用，已回写为空值（本次运行没有可用热键）"
+        )
+    } else if persisted.trim().is_empty() {
+        format!("[clipaste] 未持久化可用热键，已回写为生效值 {next}")
+    } else {
+        format!("[clipaste] 全局快捷键 {persisted} 无法解析或被占用，已回写为生效值 {next}")
+    }
+}
+
+/// The startup write-back decision point: the value to persist plus the one log
+/// line to print, or `None` = "touch neither the DB nor the log".
+///
+/// Both the save and the log sit behind this single `Option`, so:
+/// - a start whose persisted value already is the effective one does nothing
+///   (acceptance line 2: idempotent, no second write, no write-back line);
+/// - the line always carries the rejected value *and* the value that took over
+///   (acceptance line 1);
+/// - the startup body calls this exactly once, outside every retry, and the
+///   self-heal path writes only on the round that really registered
+///   (acceptance line 4).
+fn hotkey_write_back(
+    persisted: &str,
+    effective: Option<&str>,
+    candidates: &[String],
+) -> Option<(String, String)> {
+    let next = hotkey_rewrite(persisted, effective, candidates)?;
+    let line = hotkey_rewrite_log(persisted, &next);
+    Some((next, line))
+}
+
 fn resolve_dark_mode(theme: &str) -> bool {
     match theme {
         "dark" => true,
@@ -931,9 +970,14 @@ pub fn run() {
                     "candidates": tried_hotkeys,
                 }));
             }
-            if let Some(next_hotkey) =
-                hotkey_rewrite(&persisted_hotkey, effective_hotkey.as_deref(), &tried_hotkeys)
+            if let Some((next_hotkey, rewrite_log)) =
+                hotkey_write_back(&persisted_hotkey, effective_hotkey.as_deref(), &tried_hotkeys)
             {
+                // Acceptance line 1: one line carrying both the rejected value and
+                // the value that takes over. Emitted only when the write-back
+                // happens and the save worked, i.e. not on a restart whose persisted
+                // value is already the effective one (line 2) and not more than once
+                // per start (line 4).
                 let snapshot = state
                     .settings
                     .lock()
@@ -942,8 +986,9 @@ pub fn run() {
                         current.clone()
                     })
                     .unwrap_or_default();
-                if let Err(error) = setup_storage.save_settings(&snapshot) {
-                    eprintln!("[clipaste] 保存回退后的快捷键失败: {error}");
+                match setup_storage.save_settings(&snapshot) {
+                    Ok(()) => eprintln!("{rewrite_log}"),
+                    Err(error) => eprintln!("[clipaste] 保存回退后的快捷键失败: {error}"),
                 }
                 if let Ok(mut guard) = state.settings.lock() {
                     *guard = snapshot.clone();
@@ -1163,5 +1208,71 @@ mod tests {
         assert_eq!(hotkey_rewrite("", None, &tried), None);
         // Platform without hotkey support (skeleton): leave the setting alone.
         assert_eq!(hotkey_rewrite("Ctrl+Shift+V", None, &[]), None);
+    }
+
+    #[test]
+    fn hotkey_write_back_is_idempotent_and_clears_an_unusable_persisted_value() {
+        let tried = vec![
+            "Ctrl+Shift+NotAKey".to_string(),
+            "Ctrl+Shift+V".to_string(),
+            "Ctrl+Alt+V".to_string(),
+        ];
+
+        // Start #1: the persisted value cannot be parsed, the default registers ->
+        // one line that quotes the rejected value and the value that took over
+        // (acceptance line 1).
+        assert_eq!(
+            hotkey_write_back("Ctrl+Shift+NotAKey", Some("Ctrl+Shift+V"), &tried),
+            Some((
+                "Ctrl+Shift+V".to_string(),
+                "[clipaste] 全局快捷键 Ctrl+Shift+NotAKey 无法解析或被占用，已回写为生效值 Ctrl+Shift+V"
+                    .to_string()
+            ))
+        );
+
+        // The value start #1 persisted is idempotent by construction: feeding the
+        // DB back in yields `None` = neither write nor line (acceptance line 2).
+        let persisted_after_start1 =
+            hotkey_rewrite("Ctrl+Shift+NotAKey", Some("Ctrl+Shift+V"), &tried)
+                .expect("start #1 writes back");
+        assert_eq!(
+            hotkey_write_back(&persisted_after_start1, Some("Ctrl+Shift+V"), &tried),
+            None,
+            "a second start must not write the DB again nor print a write-back line"
+        );
+        assert_eq!(
+            hotkey_write_back("Ctrl+Shift+V", Some("Ctrl+Shift+V"), &tried),
+            None,
+            "a correct persisted value must stay untouched"
+        );
+
+        // Unusable persisted value *and* every candidate occupied: the end state is
+        // "no shortcut", never the illegal string, so the next start cannot read it
+        // back and repeat the fallback (acceptance line 3).
+        let (cleared_value, cleared_line) =
+            hotkey_write_back("Ctrl+Shift+NotAKey", None, &tried)
+                .expect("all occupied + unusable value clears the persisted value");
+        assert_eq!(
+            cleared_value, "",
+            "the DB must end up empty, never with the illegal string"
+        );
+        assert_eq!(
+            cleared_line,
+            "[clipaste] 全局快捷键 Ctrl+Shift+NotAKey 无法解析或被占用，已回写为空值（本次运行没有可用热键）"
+        );
+        // The cleared value is stable: a further start with nothing registered
+        // does not write again.
+        assert_eq!(hotkey_write_back("", None, &tried), None);
+
+        // Next start with that empty value: the candidate table no longer contains
+        // the illegal string (see the candidate-table test), and once a candidate
+        // registers it is written back once.
+        assert_eq!(
+            hotkey_write_back("", Some("Ctrl+Shift+V"), &["Ctrl+Shift+V".to_string()]),
+            Some((
+                "Ctrl+Shift+V".to_string(),
+                "[clipaste] 未持久化可用热键，已回写为生效值 Ctrl+Shift+V".to_string()
+            ))
+        );
     }
 }

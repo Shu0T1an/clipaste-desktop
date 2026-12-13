@@ -1201,6 +1201,26 @@ mod tests {
         let blank = hotkey_candidates(None, "   ");
         assert!(blank.len() >= 3, "{blank:?}");
         assert_eq!(blank.first().map(String::as_str), Some(DEFAULT_HOTKEY));
+
+        // Acceptance line 3: once an unusable persisted value was cleared (the
+        // V-F6 end state is an empty value), the next start builds its table from
+        // the same fixed candidates, so the string that could not be registered
+        // cannot be read back and replayed.
+        let cleared = hotkey_candidates(None, "");
+        assert_eq!(cleared.first().map(String::as_str), Some(DEFAULT_HOTKEY));
+        assert!(
+            !cleared.iter().any(|value| value.contains("NotAKey")),
+            "a cleared persisted value must not re-introduce the rejected string: {cleared:?}"
+        );
+        assert_eq!(
+            cleared,
+            vec![
+                DEFAULT_HOTKEY.to_string(),
+                FALLBACK_HOTKEYS[0].to_string(),
+                FALLBACK_HOTKEYS[1].to_string()
+            ],
+            "a cleared persisted value must yield exactly the fixed candidate table"
+        );
     }
 
     #[test]

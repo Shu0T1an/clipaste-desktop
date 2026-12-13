@@ -168,6 +168,43 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_episode_writes_the_settings_at_most_once() {
+        use std::cell::Cell;
+
+        // Sequence assertion for "one write per startup": the occupying program
+        // holds every candidate for three 2s ticks, then frees them. `writes`
+        // records every tick on which the app layer would persist (it may only do
+        // that on the round that really registered, lib.rs "adopt it here").
+        let mut recovery = HotkeyRecovery::new(table());
+        let attempts = Cell::new(0usize);
+        let mut writes: Vec<usize> = Vec::new();
+
+        for tick in 0..10 {
+            let mut register = |_: &str| {
+                attempts.set(attempts.get() + 1);
+                // 3 candidates x 3 failed rounds = 9 occupied attempts, then free.
+                attempts.get() > 9
+            };
+            if recovery.retry_round(&mut register).is_some() {
+                writes.push(tick);
+            }
+        }
+
+        assert_eq!(
+            writes,
+            vec![3],
+            "the settings may be written on exactly one 2s tick, the one that registered"
+        );
+        assert_eq!(
+            attempts.get(),
+            10,
+            "3 failed rounds x 3 candidates + 1 successful attempt"
+        );
+        assert_eq!(recovery.effective(), Some("Ctrl+Shift+V"));
+        assert!(recovery.is_recovered());
+    }
+
+    #[test]
     fn retry_cadence_stays_inside_the_three_to_five_second_window() {
         // One full interval plus the registration attempt is the worst case gap
         // between the occupying program exiting and the shortcut working again.
