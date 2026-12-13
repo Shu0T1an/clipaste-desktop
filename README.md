@@ -114,6 +114,14 @@ npx playwright test                                            # 浏览器 e2e
 ### 发布产物
 打 `v*` tag 会触发 `.github/workflows/build.yml`，在 Windows / Ubuntu 上构建并上传安装包 artifact；该 tag 还没有 Release 时会创建它并把安装包附加进去，已有的 Release 则直接补充产物。`main` 上的普通推送同样完整构建并保留 artifact，但不创建 Release。
 
+### 自动更新
+
+从 **v0.2.0** 起 Clipaste 内置自动更新（`tauri-plugin-updater` + minisign 包签名，不是 Windows Authenticode）：启动 7 秒后静默检查一次，也可以在「设置 → 关于 → 更新」里手动检查、下载并安装；Windows 走 NSIS passive 安装，完成后自动重启。默认更新源是 `https://github.com/Shu0T1an/clipaste-desktop/releases/latest/download/latest.json`，公钥在 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
+
+发版比原来多一步：`v*` tag 的 Build 用仓库 secrets `TAURI_SIGNING_PRIVATE_KEY`（私钥若设了密码再加 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）给安装包签名，产出 `.sig`，然后生成并把 `latest.json`（版本号 + `windows-x86_64` 的签名和安装包 URL）附加到该 tag 的 Release。维护者用 `gh secret set TAURI_SIGNING_PRIVATE_KEY < clipaste-updater.key` 写入私钥；私钥不要提交进仓库。
+
+**v0.1.0 不包含自动更新，0.1.0 用户必须手动安装一次 v0.2.0**，之后才能自动升级。本地或 QA 测试可用环境变量 `CLIPASTE_UPDATER_ENDPOINT` 覆盖更新地址（仅测试用，非法值回退默认 GitHub 地址；http 地址只在 debug 构建里被接受，release 强制 https），完整流程见 `tests/updater/run-local-update-e2e.ps1`。静默检查失败只写 stderr（`clipaste-desktop.exe 2> updater.log` 可查看），不影响使用。本地 `npm run tauri build` 需要设置签名私钥，或加 `--no-bundle` 只构建可执行文件。
+
 ## 从旧版本升级（数据迁移）
 
 当前版本把数据放在 `%LOCALAPPDATA%\Clipaste\`。历史上有过两种旧目录：最初的 `%LOCALAPPDATA%\ClipasteWindows\`，以及过渡版本短暂使用过的 `%LOCALAPPDATA%\ClipasteDesktop\`。应用启动时会在**打开数据库之前**自动完成迁移：

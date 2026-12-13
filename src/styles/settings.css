@@ -507,6 +507,38 @@
   font-weight: 600;
 }
 
+/* Update section */
+.update-notes {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  max-height: 132px;
+  overflow: auto;
+}
+
+.update-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.update-progress-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--settings-control-bg);
+  overflow: hidden;
+}
+
+.update-progress-bar {
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--accent);
+  transition: width 150ms ease;
+}
+
 /* Buttons */
 .btn-subtle {
   height: 30px;

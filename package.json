@@ -10,10 +10,12 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test:e2e": "playwright test",
-    "test:smoke": "powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/smoke/hotkey-smoke.ps1"
+    "test:smoke": "powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/smoke/hotkey-smoke.ps1",
+    "latest-json": "node scripts/generate-latest-json.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

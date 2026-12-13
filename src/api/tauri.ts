@@ -365,6 +365,52 @@ export async function hideCurrentWindow(): Promise<void> {
   await getCurrentWindow().hide();
 }
 
+export interface UpdateInfo {
+  currentVersion: string;
+  version: string;
+  date: string | null;
+  body: string | null;
+}
+
+export interface UpdaterStatus {
+  currentVersion: string;
+  endpoint: string;
+  lastCheckAt: string | null;
+  available: UpdateInfo | null;
+}
+
+export interface UpdateProgress {
+  downloaded: number;
+  total: number | null;
+}
+
+const DEFAULT_UPDATER_ENDPOINT =
+  "https://github.com/Shu0T1an/clipaste-desktop/releases/latest/download/latest.json";
+
+export async function getUpdaterStatus(): Promise<UpdaterStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      currentVersion: "0.1.0",
+      endpoint: DEFAULT_UPDATER_ENDPOINT,
+      lastCheckAt: null,
+      available: null,
+    };
+  }
+  return invoke<UpdaterStatus>("updater_status");
+}
+
+export async function checkForUpdates(): Promise<UpdateInfo | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<UpdateInfo | null>("updater_check");
+}
+
+export async function downloadAndInstallUpdate(): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("浏览器预览模式不支持安装更新");
+  }
+  await invoke("updater_download_and_install");
+}
+
 /** `get_hotkey_status()` (v1.2 V-F6): never claims an unregistered shortcut. */
 export interface HotkeyStatus {
   registered: string | null;
@@ -393,6 +439,8 @@ export async function subscribeEvents(handlers: {
   onCopyHint?: (hint: CopyHintPayload) => void;
   onHotkeyUnavailable?: (payload: HotkeyUnavailablePayload) => void;
   onSettingsOpened?: () => void;
+  onUpdateAvailable?: (info: UpdateInfo) => void;
+  onUpdateProgress?: (progress: UpdateProgress) => void;
 }): Promise<UnlistenFn[]> {
   if (!isTauriRuntime()) return [];
   const subs: Promise<UnlistenFn>[] = [];
@@ -437,6 +485,14 @@ export async function subscribeEvents(handlers: {
   if (handlers.onSettingsOpened) {
     const fn = handlers.onSettingsOpened;
     subs.push(listen("settings:opened", () => fn()));
+  }
+  if (handlers.onUpdateAvailable) {
+    const fn = handlers.onUpdateAvailable;
+    subs.push(listen<UpdateInfo>("updater:available", (e) => fn(e.payload)));
+  }
+  if (handlers.onUpdateProgress) {
+    const fn = handlers.onUpdateProgress;
+    subs.push(listen<UpdateProgress>("updater:progress", (e) => fn(e.payload)));
   }
   return Promise.all(subs);
 }
