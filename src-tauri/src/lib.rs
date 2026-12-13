@@ -105,8 +105,23 @@ fn copy_hint_text() -> &'static str {
 }
 
 fn hint_active(state: &AppState) -> bool {
-    let until = state.hint_until_ms.load(Ordering::SeqCst);
-    until != 0 && Utc::now().timestamp_millis() < until
+    hint_key_should_hide(
+        state.hint_until_ms.load(Ordering::SeqCst),
+        Utc::now().timestamp_millis(),
+    )
+}
+
+/// Whether a real key press during the "copied, press Ctrl+V" grace window has
+/// to hide the panel (v1.2 V-F1).
+///
+/// Pure on purpose: it only compares the deadline against "now", both epoch
+/// milliseconds. `0` means the hint was already cancelled (any hide path bumps
+/// `hint_token` and zeroes the deadline), and a press at/after the deadline is a
+/// normal key press belonging to the target application — the grace timer owns
+/// that transition. Keeping the predicate here is what makes the online call
+/// sites and the unit test the *same* judgement.
+fn hint_key_should_hide(hint_until_ms: i64, now_ms: i64) -> bool {
+    hint_until_ms != 0 && now_ms < hint_until_ms
 }
 
 /// Cancel a pending hint (any hide path, any new summon).
@@ -143,12 +158,11 @@ fn publish_copy_hint(app: &AppHandle, state: &AppState, token: u64, grace_ms: i6
         if key_token.load(Ordering::SeqCst) == token {
             let handle = key_app.clone();
             let _ = key_app.run_on_main_thread(move || {
-                if handle
-                    .state::<AppState>()
-                    .hint_until_ms
-                    .load(Ordering::SeqCst)
-                    != 0
-                {
+                let state = handle.state::<AppState>();
+                if hint_key_should_hide(
+                    state.hint_until_ms.load(Ordering::SeqCst),
+                    Utc::now().timestamp_millis(),
+                ) {
                     hide_panel_internal(&handle, true);
                 }
             });
@@ -1172,6 +1186,31 @@ mod tests {
         assert_eq!(parse_copy_hint_ms(Some("-5")), (900, false));
         assert_eq!(parse_copy_hint_ms(Some("3000")), (3000, true));
         assert_eq!(parse_copy_hint_ms(Some(" 10000 ")), (10000, true));
+    }
+
+    #[test]
+    fn a_key_press_inside_the_grace_window_hides_the_panel() {
+        // v1.2 V-F1: keeping the panel visible for the grace window is only half
+        // of it — a real key press during that window must hide it immediately
+        // (the global hook's LLKHF_INJECTED filter is untouched: injected keys
+        // never reach this predicate at all).
+        let until = 1_000_000i64;
+
+        // 1. Inside the grace window -> hide.
+        assert!(hint_key_should_hide(until, until - 1));
+        assert!(hint_key_should_hide(until, until - 900));
+        assert!(hint_key_should_hide(until, 1));
+
+        // 2. Grace already over -> the deadline/timer path owns the hide, a key
+        // press at or after it belongs to the target application.
+        assert!(!hint_key_should_hide(until, until));
+        assert!(!hint_key_should_hide(until, until + 1));
+        assert!(!hint_key_should_hide(until, until + 5_000));
+
+        // 3. Deadline cleared (cancelled / new summon / already hidden) -> there
+        // is nothing to hide any more.
+        assert!(!hint_key_should_hide(0, 0));
+        assert!(!hint_key_should_hide(0, until - 1));
     }
 
     #[test]
