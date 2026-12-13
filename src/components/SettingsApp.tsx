@@ -3,12 +3,14 @@ import {
   Ban,
   Check,
   ChevronsUpDown,
+  Download,
   FolderOpen,
   Info,
   Keyboard,
   Minus,
   PanelLeft,
   Plus,
+  RefreshCw,
   RotateCcw,
   Settings,
   Shield,
@@ -17,16 +19,21 @@ import {
   X,
 } from "lucide-react";
 import {
+  checkForUpdates,
   clearUnpinned,
+  downloadAndInstallUpdate,
   getResolvedTheme,
   getSettings,
   getStorageStats,
+  getUpdaterStatus,
   hideCurrentWindow,
   minimizeCurrentWindow,
   openDataDir,
   pickIgnoredApp,
   subscribeEvents,
   updateSettings,
+  type UpdateInfo,
+  type UpdaterStatus,
 } from "../api/tauri";
 import {
   ACCENT_PRESETS,
@@ -212,6 +219,22 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function formatCheckedAt(value: string | null): string {
+  if (!value) return "尚未检查";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`;
+}
+
+function notesSummary(body: string | null): string {
+  if (!body) return "";
+  const text = body.trim().replace(/\r\n/g, "\n");
+  return text.length > 220 ? `${text.slice(0, 220)}…` : text;
+}
+
 export const SettingsApp: React.FC = () => {
   const [activeTab, setActiveTab] = useState<SettingsTab>("general");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -220,6 +243,13 @@ export const SettingsApp: React.FC = () => {
   const [stats, setStats] = useState<StorageStats | null>(null);
   const [selectedIgnoredPath, setSelectedIgnoredPath] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ text: string; error?: boolean } | null>(null);
+  const [updater, setUpdater] = useState<UpdaterStatus | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateBusy, setUpdateBusy] = useState<"checking" | "installing" | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<{ downloaded: number; total: number | null } | null>(
+    null
+  );
+  const [updateMessage, setUpdateMessage] = useState<{ text: string; error?: boolean } | null>(null);
 
   const detailRef = useRef<HTMLElement>(null);
   const bannerTimer = useRef<number | null>(null);
@@ -232,6 +262,15 @@ export const SettingsApp: React.FC = () => {
 
   const refreshStats = useCallback(() => {
     getStorageStats().then(setStats).catch(console.error);
+  }, []);
+
+  const refreshUpdater = useCallback(() => {
+    getUpdaterStatus()
+      .then((status) => {
+        setUpdater(status);
+        if (status.available) setUpdateInfo(status.available);
+      })
+      .catch(console.error);
   }, []);
 
   const syncThemeToDocument = useCallback(async (themeChoice: AppSettings["theme"], accent: string) => {
@@ -254,7 +293,8 @@ export const SettingsApp: React.FC = () => {
       })
       .catch(console.error);
     refreshStats();
-  }, [refreshStats, syncThemeToDocument]);
+    refreshUpdater();
+  }, [refreshStats, refreshUpdater, syncThemeToDocument]);
 
   useEffect(() => {
     let active = true;
@@ -275,6 +315,14 @@ export const SettingsApp: React.FC = () => {
       onCleared: () => {
         if (active) refreshStats();
       },
+      onUpdateAvailable: (info) => {
+        if (!active) return;
+        setUpdateInfo(info);
+        refreshUpdater();
+      },
+      onUpdateProgress: (progress) => {
+        if (active) setUpdateProgress({ downloaded: progress.downloaded, total: progress.total });
+      },
     }).then((fns) => {
       if (active) unsubs = fns;
       else fns.forEach((f) => f());
@@ -283,7 +331,7 @@ export const SettingsApp: React.FC = () => {
       active = false;
       unsubs.forEach((f) => f());
     };
-  }, [refreshStats, syncThemeToDocument]);
+  }, [refreshStats, refreshUpdater, syncThemeToDocument]);
 
   const applyPatch = useCallback(
     async (patch: Partial<AppSettings>) => {
@@ -345,6 +393,48 @@ export const SettingsApp: React.FC = () => {
     });
     setSelectedIgnoredPath(null);
   };
+
+  const handleCheckUpdates = async () => {
+    if (updateBusy) return;
+    setUpdateBusy("checking");
+    setUpdateMessage(null);
+    try {
+      const info = await checkForUpdates();
+      setUpdateInfo(info);
+      refreshUpdater();
+      setUpdateMessage(
+        info ? { text: `发现新版本 v${info.version}` } : { text: "当前已是最新版本" }
+      );
+    } catch (err) {
+      setUpdateMessage({ text: String(err), error: true });
+      refreshUpdater();
+    } finally {
+      setUpdateBusy(null);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    // Installing is only possible for a version that was actually detected.
+    if (!updateInfo || updateBusy) return;
+    setUpdateBusy("installing");
+    setUpdateProgress({ downloaded: 0, total: null });
+    setUpdateMessage({ text: `正在下载 v${updateInfo.version}…` });
+    try {
+      await downloadAndInstallUpdate();
+      setUpdateMessage({ text: "下载完成，正在启动安装程序…" });
+    } catch (err) {
+      setUpdateMessage({ text: String(err), error: true });
+      setUpdateBusy(null);
+      setUpdateProgress(null);
+    }
+  };
+
+  const currentVersion = updater?.currentVersion ?? "0.1.0";
+  const downloadPercent =
+    updateProgress?.total && updateProgress.total > 0
+      ? Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))
+      : null;
+  const updateNotes = updateInfo ? notesSummary(updateInfo.body) : "";
 
   const navItems: Array<{
     id: SettingsTab;
@@ -858,8 +948,87 @@ export const SettingsApp: React.FC = () => {
                 <div className="about-logo">P</div>
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 16, fontWeight: 700 }}>Clipaste</div>
-                  <div className="row-sub">Windows 版 · 版本 v0.1.0 · 基于 Tauri 2 + React + Rust</div>
+                  <div className="row-sub">
+                    Windows 版 · 版本 v{currentVersion} · 基于 Tauri 2 + React + Rust
+                  </div>
                 </div>
+              </div>
+
+              <div className="section-block">
+                <h2 className="section-title">更新</h2>
+                <div className="section-card">
+                  <div className="setting-row">
+                    <span className="row-label">当前版本</span>
+                    <span className="row-sub" style={{ fontSize: 12.5 }}>
+                      v{currentVersion}
+                    </span>
+                  </div>
+                  <div className="setting-row">
+                    <span className="row-label">上次检查时间</span>
+                    <span className="row-sub" style={{ fontSize: 12.5 }}>
+                      {formatCheckedAt(updater?.lastCheckAt ?? null)}
+                    </span>
+                  </div>
+                  {updateInfo && (
+                    <div className="setting-row align-top">
+                      <div style={{ flex: 1 }}>
+                        <div className="row-label">发现新版本 v{updateInfo.version}</div>
+                        {updateNotes && <div className="row-sub update-notes">{updateNotes}</div>}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-subtle"
+                        disabled={updateBusy !== null}
+                        onClick={handleInstallUpdate}
+                      >
+                        <Download size={13} />
+                        <span>{updateBusy === "installing" ? "安装中…" : "下载并安装"}</span>
+                      </button>
+                    </div>
+                  )}
+                  {updateProgress && (
+                    <div className="setting-row">
+                      <div className="update-progress">
+                        <div className="update-progress-track">
+                          <div
+                            className="update-progress-bar"
+                            style={{
+                              width: downloadPercent === null ? "100%" : `${downloadPercent}%`,
+                              opacity: downloadPercent === null ? 0.45 : 1,
+                            }}
+                          />
+                        </div>
+                        <span className="row-sub">
+                          {downloadPercent === null ? "下载中…" : `下载中 ${downloadPercent}%`}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                  {updateMessage && (
+                    <div
+                      className={`settings-status-banner${updateMessage.error ? " error" : ""}`}
+                      style={{ margin: "4px 0 10px" }}
+                    >
+                      {updateMessage.text}
+                    </div>
+                  )}
+                  <div className="setting-row">
+                    <span className="row-label">手动检查更新</span>
+                    <button
+                      type="button"
+                      className="btn-subtle"
+                      disabled={updateBusy !== null}
+                      onClick={handleCheckUpdates}
+                    >
+                      <RefreshCw size={13} />
+                      <span>{updateBusy === "checking" ? "检查中…" : "检查更新"}</span>
+                    </button>
+                  </div>
+                </div>
+                <p className="section-footer">
+                  更新包使用 minisign 签名校验，只有检测到新版本时才可安装；安装完成后 Clipaste
+                  会自动重启（Windows 使用 NSIS passive 安装）。启动 7 秒后会静默检查一次，失败不影响使用。
+                </p>
               </div>
 
               <div className="section-block">

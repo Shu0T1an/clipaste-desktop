@@ -3,6 +3,7 @@ mod dominant_color;
 mod models;
 mod platform;
 mod storage;
+mod updater;
 
 use std::collections::HashSet;
 use std::fs;
@@ -480,6 +481,8 @@ pub fn run() {
     let setup_ignored = Arc::clone(&ignored_exes);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updater::UpdaterState::default())
         .manage(AppState {
             storage,
             settings: Mutex::new(initial_settings),
@@ -530,6 +533,9 @@ pub fn run() {
             open_settings,
             hide_panel,
             quit_app,
+            updater::updater_status,
+            updater::updater_check,
+            updater::updater_download_and_install,
         ])
         .on_window_event(|window, event| match window.label() {
             "main" => match event {
@@ -661,6 +667,8 @@ pub fn run() {
             )?;
 
             spawn_activate_watcher(app_handle.clone());
+            // Silent, delayed update check: never blocks the panel or the tray.
+            updater::spawn_startup_check(app_handle.clone());
             show_panel_internal(&app_handle, None);
 
             Ok(())
