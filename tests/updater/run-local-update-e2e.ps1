@@ -234,7 +234,7 @@ try {
         if (-not $newInstalled) {
             throw "installed executable never reached version $NewVersion (passive installer may still be running)"
         }
-        Write-Host "[e2e] installed executable now reports $newInstalled"
+        Write-Host "[e2e] $(Get-Date -Format o) installed executable now reports $newInstalled"
 
         # The installer restarts Clipaste; read the version back from the UI.
         $restarted = $null
@@ -245,6 +245,7 @@ try {
                 Select-Object -First 1
         }
         if ($restarted) {
+            Write-Host "[e2e] $(Get-Date -Format o) installer restarted Clipaste (pid $($restarted.Id))"
             $restartedPort = Get-CdpPort $restarted.Id
             if ($restartedPort) {
                 & node $driver --port $restartedPort --current-version $NewVersion --expect-version $NewVersion --read-only

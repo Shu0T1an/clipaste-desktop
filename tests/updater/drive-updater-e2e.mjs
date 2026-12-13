@@ -28,6 +28,7 @@ if (!port) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const stamp = () => new Date().toISOString();
 
 const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
 const pages = browser.contexts().flatMap((context) => context.pages());
@@ -55,6 +56,7 @@ if (!heroText.includes(`v${currentVersion}`)) {
 }
 
 if (readOnly) {
+  console.log(`[e2e] ${stamp()} restarted app shows: ${heroText}`);
   console.log(JSON.stringify({ heroText, expectedVersion }, null, 2));
   process.exit(heroText.includes(`v${expectedVersion}`) ? 0 : 1);
 }
@@ -90,6 +92,7 @@ if (screenshot) await settingsPage.screenshot({ path: `${screenshot}-available.p
 // 2a. Negative case: a tampered .sig must be rejected with a readable Chinese
 // error and the app must keep running (no installer, no crash).
 if (expectSignatureError) {
+  console.log(`[e2e] ${stamp()} clicking 下载并安装 (tampered signature)`);
   await updateSection.getByRole("button", { name: "下载并安装" }).click();
   await settingsPage.waitForFunction(
     () => document.body.innerText.includes("签名校验失败"),
@@ -97,6 +100,7 @@ if (expectSignatureError) {
     { timeout: 120000 }
   );
   const banner = (await settingsPage.locator(".settings-status-banner.error").first().innerText()).trim();
+  console.log(`[e2e] ${stamp()} rejection banner: ${banner}`);
   if (screenshot) await settingsPage.screenshot({ path: `${screenshot}-signature-error.png` });
   console.log(
     JSON.stringify(
@@ -118,6 +122,7 @@ let disconnected = false;
 browser.on("disconnected", () => {
   disconnected = true;
 });
+console.log(`[e2e] ${stamp()} clicking 下载并安装`);
 await updateSection.getByRole("button", { name: "下载并安装" }).click();
 if (screenshot) await settingsPage.screenshot({ path: `${screenshot}-installing.png` }).catch(() => {});
 
@@ -126,6 +131,7 @@ while (!disconnected && Date.now() < deadline) {
   await sleep(500);
 }
 
+console.log(`[e2e] ${stamp()} app/CDP disconnected (installer launched)`);
 console.log(
   JSON.stringify(
     {
