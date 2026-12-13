@@ -93,6 +93,12 @@ pub fn hotkey_candidates_tried() -> Vec<String> {
     clipboard::hotkey_candidates_tried()
 }
 
+/// Install the callback the listener thread calls when an occupied hotkey heals
+/// itself (V-F6 self-heal). Called once from the app layer at startup.
+pub fn set_hotkey_recovery_hook(hook: Box<dyn Fn(&str) + Send + Sync>) {
+    clipboard::set_hotkey_recovery_hook(hook);
+}
+
 /// Show a fatal startup error in a native dialog (V-F4).
 pub fn fatal_error_dialog(title: &str, message: &str) {
     dialog::fatal_error_dialog(title, message);

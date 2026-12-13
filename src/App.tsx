@@ -163,7 +163,16 @@ export const App: React.FC = () => {
         if (active) reloadItems();
       },
       onSettingsChanged: (next) => {
-        if (active) setSettings(next);
+        if (!active) return;
+        setSettings(next);
+        // v1.2 V-F6 self-heal: a self-healed shortcut arrives as
+        // `settings:changed`, but the warning is only cleared by the real
+        // registration status, so re-read it instead of trusting the value.
+        getHotkeyStatus()
+          .then((status) => {
+            if (active) setHotkeyWarning(status.warning);
+          })
+          .catch(() => undefined);
       },
       onPanelHidden: () => {
         if (active) setCopyHint(null);

@@ -16,6 +16,7 @@
 // of the frozen interface, not dead code to delete.
 #![allow(dead_code)]
 
+pub mod hotkey_recovery;
 pub mod traits;
 pub mod types;
 
@@ -23,8 +24,8 @@ pub mod types;
 mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{
-    capabilities, fatal_error_dialog, hotkey_candidates_tried, restore_focus, start_key_watcher,
-    stop_key_watcher,
+    capabilities, fatal_error_dialog, hotkey_candidates_tried, restore_focus,
+    set_hotkey_recovery_hook, start_key_watcher, stop_key_watcher,
 };
 #[cfg(target_os = "windows")]
 pub(crate) use windows::migrate_legacy_autostart;
@@ -33,8 +34,8 @@ pub(crate) use windows::migrate_legacy_autostart;
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    capabilities, fatal_error_dialog, hotkey_candidates_tried, restore_focus, start_key_watcher,
-    stop_key_watcher,
+    capabilities, fatal_error_dialog, hotkey_candidates_tried, restore_focus,
+    set_hotkey_recovery_hook, start_key_watcher, stop_key_watcher,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use macos::migrate_legacy_autostart;
@@ -43,8 +44,8 @@ pub(crate) use macos::migrate_legacy_autostart;
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    capabilities, fatal_error_dialog, hotkey_candidates_tried, restore_focus, start_key_watcher,
-    stop_key_watcher,
+    capabilities, fatal_error_dialog, hotkey_candidates_tried, restore_focus,
+    set_hotkey_recovery_hook, start_key_watcher, stop_key_watcher,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use linux::migrate_legacy_autostart;

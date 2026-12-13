@@ -951,6 +951,51 @@ pub fn run() {
                 let _ = app_handle.emit("settings:changed", snapshot);
             }
 
+            // v1.2 V-F6 self-heal: when every candidate was occupied the listener
+            // keeps retrying the same table every ~2s. As soon as one really
+            // registers, adopt it here: drop the visible warning, rewrite the
+            // persisted value to the shortcut that works, and reuse the existing
+            // `settings:changed` event so the panel and the settings page show the
+            // truth without a restart. No new UI.
+            let recovery_app = app_handle.clone();
+            platform::set_hotkey_recovery_hook(Box::new(move |shortcut: &str| {
+                let shortcut = shortcut.trim().to_string();
+                if shortcut.is_empty() {
+                    return;
+                }
+                let app = recovery_app.clone();
+                let _ = std::thread::Builder::new()
+                    .name("clipaste-hotkey-heal".to_string())
+                    .spawn(move || {
+                        let state = app.state::<AppState>();
+                        if let Ok(mut guard) = state.hotkey_warning.lock() {
+                            *guard = None;
+                        }
+                        let Ok(mut snapshot) = state.settings.lock().map(|s| s.clone()) else {
+                            return;
+                        };
+                        if snapshot.hotkey.trim().is_empty() {
+                            // The V-F6 "no usable shortcut" marker is exactly what
+                            // has to be rewritten to the combination that works now.
+                            snapshot.hotkey = shortcut.clone();
+                        } else if snapshot.hotkey != shortcut {
+                            // A combination the user picked meanwhile wins; it is
+                            // already persisted, only the registration changed.
+                            eprintln!(
+                                "[clipaste] 全局快捷键 {shortcut} 已自愈，但设置里是 {}，保留用户设置",
+                                snapshot.hotkey
+                            );
+                        }
+                        if let Err(error) = state.storage.save_settings(&snapshot) {
+                            eprintln!("[clipaste] 自愈后保存快捷键失败: {error}");
+                        }
+                        if let Ok(mut guard) = state.settings.lock() {
+                            *guard = snapshot.clone();
+                        }
+                        let _ = app.emit("settings:changed", snapshot);
+                    });
+            }));
+
             show_panel_internal(&app_handle, None);
 
             Ok(())

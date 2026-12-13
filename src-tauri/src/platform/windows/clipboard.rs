@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -27,13 +27,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    PostMessageW, PostThreadMessageW, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_QUIT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW, KillTimer,
+    PostMessageW, PostThreadMessageW, RegisterClassW, SetTimer, TranslateMessage, HWND_MESSAGE, MSG,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_QUIT, WM_TIMER,
+    WNDCLASSW,
 };
 
 use crate::classifier::{classify_text, compute_hash, make_text_preview};
 use crate::models::{ClipboardItem, ContentType, NewClipboardItem};
+use crate::platform::hotkey_recovery::{HotkeyRecovery, HOTKEY_RETRY_INTERVAL_MS};
 use crate::platform::types::{
     ErrorCode, ForegroundHandle, MonitorEvent, PlatformError, PlatformResult, WatchContext,
 };
@@ -42,6 +44,9 @@ use super::app_icon::extract_source_app_info;
 
 const HOTKEY_TOGGLE_ID: i32 = 1;
 const WM_APP_REBIND_HOTKEY: u32 = WM_APP + 1;
+/// `SetTimer` id of the self-heal tick (V-F6): fires only while every hotkey
+/// candidate is occupied, i.e. when the app has no usable summon shortcut.
+const HOTKEY_RETRY_TIMER_ID: usize = 2;
 
 /// Shortcut used when the persisted setting is missing or unparseable.
 const DEFAULT_HOTKEY: &str = "Ctrl+Shift+V";
@@ -64,6 +69,37 @@ static DESIRED_HOTKEY: OnceLock<Mutex<String>> = OnceLock::new();
 static EFFECTIVE_HOTKEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 /// The candidates the last `start` really tried, in order (for the UI hint).
 static TRIED_HOTKEYS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+/// The pending self-heal episode: armed only when every candidate was occupied
+/// at startup, disarmed as soon as one really registers (V-F6).
+static RETRY_STATE: OnceLock<Mutex<Option<HotkeyRecovery>>> = OnceLock::new();
+/// Callback the app layer installs to learn about a self-healed shortcut
+/// (`None` before `set_hotkey_recovery_hook` runs).
+type RecoveryHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+static HOTKEY_RECOVERY_HOOK: OnceLock<Mutex<Option<RecoveryHook>>> = OnceLock::new();
+
+fn retry_state() -> &'static Mutex<Option<HotkeyRecovery>> {
+    RETRY_STATE.get_or_init(|| Mutex::new(None))
+}
+
+fn recovery_hook() -> &'static Mutex<Option<RecoveryHook>> {
+    HOTKEY_RECOVERY_HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Install the callback the listener thread calls when an occupied hotkey heals
+/// itself (V-F6 self-heal). Called once from the app layer at startup.
+pub fn set_hotkey_recovery_hook(hook: Box<dyn Fn(&str) + Send + Sync>) {
+    let hook: RecoveryHook = Arc::from(hook);
+    if let Ok(mut guard) = recovery_hook().lock() {
+        *guard = Some(hook);
+    }
+}
+
+fn notify_hotkey_recovered(shortcut: &str) {
+    let hook = recovery_hook().lock().ok().and_then(|guard| guard.clone());
+    if let Some(hook) = hook {
+        hook(shortcut);
+    }
+}
 
 fn desired_hotkey() -> &'static Mutex<String> {
     DESIRED_HOTKEY.get_or_init(|| Mutex::new(DEFAULT_HOTKEY.to_string()))
@@ -363,6 +399,10 @@ pub fn start_clipboard_and_hotkey_thread(ctx: WatchContext) -> Result<(), String
     if let Ok(mut guard) = effective_hotkey().lock() {
         *guard = None;
     }
+    // A new start supersedes any self-heal episode of a previous one.
+    if let Ok(mut guard) = retry_state().lock() {
+        *guard = None;
+    }
     let _ = LISTENER_CTX.set(ctx);
 
     let _ = CURRENT_HOTKEY.set(Mutex::new((init_mods, init_vk)));
@@ -449,6 +489,26 @@ pub fn start_clipboard_and_hotkey_thread(ctx: WatchContext) -> Result<(), String
                 eprintln!(
                     "[clipaste] 所有候选全局快捷键都注册失败，本次运行没有可用的呼出快捷键（请到设置里更换组合键）"
                 );
+                // V-F6 self-heal: a program that only *temporarily* occupies the
+                // keys must not disable the app until the next restart. Arm the
+                // same candidate table on a ~2s timer; the tick below registers
+                // for real and only logs the state change (recovered), never the
+                // individual failed attempts.
+                if let Ok(mut guard) = retry_state().lock() {
+                    *guard = Some(HotkeyRecovery::new(candidates.clone()));
+                }
+                if SetTimer(
+                    hwnd,
+                    HOTKEY_RETRY_TIMER_ID,
+                    HOTKEY_RETRY_INTERVAL_MS as u32,
+                    None,
+                ) != 0
+                {
+                    eprintln!(
+                        "[clipaste] 无可用热键：每 {}s 按同一候选表重试一次，占用解除后会自动恢复（无需重启）",
+                        HOTKEY_RETRY_INTERVAL_MS / 1000
+                    );
+                }
             }
             if let Ok(mut guard) = effective_hotkey().lock() {
                 *guard = registered.clone();
@@ -462,6 +522,7 @@ pub fn start_clipboard_and_hotkey_thread(ctx: WatchContext) -> Result<(), String
             }
 
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+            stop_hotkey_retry(hwnd);
             let _ = RemoveClipboardFormatListener(hwnd);
             LISTENER_HWND.store(0, Ordering::SeqCst);
             LISTENER_TID.store(0, Ordering::SeqCst);
@@ -506,6 +567,14 @@ unsafe extern "system" fn message_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            // V-F6 self-heal tick: still no usable shortcut after every
+            // candidate was occupied -> try the same table again.
+            if wparam.0 == HOTKEY_RETRY_TIMER_ID {
+                retry_occupied_hotkeys(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_APP_REBIND_HOTKEY => {
             let new_mods = HOT_KEY_MODIFIERS(wparam.0 as u32);
             let new_vk = lparam.0 as u32;
@@ -518,6 +587,8 @@ unsafe extern "system" fn message_wnd_proc(
                         *guard = (new_mods, new_vk);
                     }
                 }
+                // A working shortcut makes any self-heal episode moot.
+                stop_hotkey_retry(hwnd);
                 Ok(())
             } else {
                 // Restore previous working hotkey if new one conflicts
@@ -544,6 +615,82 @@ unsafe extern "system" fn message_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// One self-heal round while every candidate is (or was) occupied.
+///
+/// Runs on the listener thread, so `RegisterHotKey` targets the same message
+/// window and `HOTKEY_TOGGLE_ID` as the startup path — the shortcut that wins
+/// here behaves exactly like one registered at startup. Only a *real* success is
+/// published as effective; failed rounds are silent (the startup line already
+/// says the app has no usable hotkey) and only the state change is logged.
+unsafe fn retry_occupied_hotkeys(hwnd: HWND) {
+    // Something works again (a rebind or an earlier tick): stop healing.
+    if effective_hotkey()
+        .lock()
+        .map(|guard| guard.is_some())
+        .unwrap_or(false)
+    {
+        let _ = KillTimer(hwnd, HOTKEY_RETRY_TIMER_ID);
+        return;
+    }
+
+    // Take the episode out of the mutex instead of holding the lock across
+    // `RegisterHotKey`, so the tick can never block a status query.
+    let Some(state_lock) = RETRY_STATE.get() else {
+        return;
+    };
+    let mut state = match state_lock.lock().map(|mut guard| guard.take()) {
+        Ok(Some(state)) => state,
+        Ok(None) => return,
+        Err(_) => return,
+    };
+
+    let mut winner: Option<(String, HOT_KEY_MODIFIERS, u32)> = None;
+    let _ = state.retry_round(&mut |candidate: &str| {
+        let Ok((mods, vk)) = parse_hotkey(candidate) else {
+            return false;
+        };
+        if RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, mods | MOD_NOREPEAT, vk).is_ok() {
+            winner = Some((candidate.to_string(), mods, vk));
+            true
+        } else {
+            false
+        }
+    });
+
+    if let Some((shortcut, mods, vk)) = winner {
+        if let Some(current) = CURRENT_HOTKEY.get() {
+            if let Ok(mut guard) = current.lock() {
+                *guard = (mods, vk);
+            }
+        }
+        if let Ok(mut guard) = effective_hotkey().lock() {
+            *guard = Some(shortcut.clone());
+        }
+        let _ = KillTimer(hwnd, HOTKEY_RETRY_TIMER_ID);
+        eprintln!(
+            "[clipaste] 全局快捷键 {shortcut} 已自愈：占用已解除，正式生效（第 {} 次重试成功）",
+            state.rounds()
+        );
+        notify_hotkey_recovered(&shortcut);
+        return;
+    }
+
+    // Still occupied: keep the episode armed for the next tick (silently).
+    if let Ok(mut guard) = state_lock.lock() {
+        *guard = Some(state);
+    }
+}
+
+/// Stop the self-heal timer and forget the pending episode.
+unsafe fn stop_hotkey_retry(hwnd: HWND) {
+    let _ = KillTimer(hwnd, HOTKEY_RETRY_TIMER_ID);
+    if let Some(lock) = RETRY_STATE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
     }
 }
 

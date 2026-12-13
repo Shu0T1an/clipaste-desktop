@@ -61,6 +61,9 @@ pub fn hotkey_candidates_tried() -> Vec<String> {
     Vec::new()
 }
 
+/// Skeleton: nothing is ever registered, so there is nothing to heal either.
+pub fn set_hotkey_recovery_hook(_hook: Box<dyn Fn(&str) + Send + Sync>) {}
+
 /// Skeleton: no native dialog, stderr is all we have.
 pub fn fatal_error_dialog(_title: &str, message: &str) {
     eprintln!("{message}");
