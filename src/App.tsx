@@ -4,6 +4,7 @@ import {
   clearUnpinned,
   copyItem,
   deleteItem,
+  getHotkeyStatus,
   getResolvedTheme,
   getSettings,
   hidePanel,
@@ -17,7 +18,13 @@ import {
 } from "./api/tauri";
 import { ClipboardCard } from "./components/ClipboardCard";
 import { HeaderBar } from "./components/HeaderBar";
-import { DEFAULT_SETTINGS, type AppSettings, type ClipboardItem, type FilterScope } from "./types";
+import {
+  DEFAULT_SETTINGS,
+  pasteReasonHint,
+  type AppSettings,
+  type ClipboardItem,
+  type FilterScope,
+} from "./types";
 
 function playCopyTick() {
   try {
@@ -68,6 +75,11 @@ export const App: React.FC = () => {
   const [searchExpanded, setSearchExpanded] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [notice, setNotice] = useState<string | null>(null);
+  // v1.2 V-F1: indigo "copied, press Ctrl+V" hint that keeps the panel visible
+  // for a moment after the clipboard was written while auto-paste is off.
+  const [copyHint, setCopyHint] = useState<string | null>(null);
+  // v1.2 V-F6: visible warning when no global hotkey could be registered.
+  const [hotkeyWarning, setHotkeyWarning] = useState<string | null>(null);
 
   const trackRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -118,6 +130,9 @@ export const App: React.FC = () => {
   // Initial load
   useEffect(() => {
     getSettings().then(setSettings).catch(console.error);
+    getHotkeyStatus()
+      .then((status) => setHotkeyWarning(status.warning))
+      .catch(console.error);
   }, []);
 
   // Reload whenever filter or search changes
@@ -148,10 +163,29 @@ export const App: React.FC = () => {
         if (active) reloadItems();
       },
       onSettingsChanged: (next) => {
-        if (active) setSettings(next);
+        if (!active) return;
+        setSettings(next);
+        // v1.2 V-F6 self-heal: a self-healed shortcut arrives as
+        // `settings:changed`, but the warning is only cleared by the real
+        // registration status, so re-read it instead of trusting the value.
+        getHotkeyStatus()
+          .then((status) => {
+            if (active) setHotkeyWarning(status.warning);
+          })
+          .catch(() => undefined);
+      },
+      onPanelHidden: () => {
+        if (active) setCopyHint(null);
+      },
+      onHotkeyUnavailable: (payload) => {
+        if (active) setHotkeyWarning(payload.message);
+      },
+      onCopyHint: (hint) => {
+        if (active) setCopyHint(hint.text);
       },
       onPanelShown: () => {
         if (!active) return;
+        setCopyHint(null);
         const s = settingsRef.current;
         if (s.clearSearchOnOpen) {
           setSearchQuery("");
@@ -195,8 +229,13 @@ export const App: React.FC = () => {
     async (id: string, plainText = false) => {
       try {
         const res = await pasteItem(id, plainText);
-        if (res.message) {
+        if (res.reason === "autoPasteDisabled") {
+          // v1.2 V-F1: the indigo copy hint (panel:copy-hint) is the feedback
+          // here, a second toast would stack two messages.
+        } else if (res.message) {
           showNotice(res.message);
+        } else if (res.reason) {
+          showNotice(pasteReasonHint(res.reason));
         }
       } catch (err) {
         showNotice(`粘贴失败：${String(err)}`);
@@ -389,6 +428,24 @@ export const App: React.FC = () => {
     handleDelete,
   ]);
 
+  // v1.2 V-F1: while the hint is visible, any key/Esc/click dismisses it at
+  // once (the backend key watcher covers keys that go to the target app).
+  useEffect(() => {
+    if (!copyHint) return;
+    const dismiss = () => {
+      setCopyHint(null);
+      void hidePanel(true);
+    };
+    const onKeyDown = () => dismiss();
+    const onPointerDown = () => dismiss();
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [copyHint]);
+
   // Map vertical mouse wheel to smooth horizontal card scrolling
   const handleWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
     const el = trackRef.current;
@@ -431,6 +488,24 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {copyHint && (
+        <div className="panel-copy-hint" role="status">
+          {copyHint}
+        </div>
+      )}
+
+      {hotkeyWarning && (
+        <button
+          type="button"
+          className="panel-hotkey-warning"
+          role="alert"
+          title="点击打开设置，换一个组合键"
+          onClick={() => void openSettingsWindow()}
+        >
+          {hotkeyWarning}
+        </button>
+      )}
+
       <main className="card-track" ref={trackRef} onWheel={handleWheel}>
         {items.length === 0 ? (
           <div className="empty-state">
@@ -441,7 +516,9 @@ export const App: React.FC = () => {
             <div className="empty-subtitle">
               {searchQuery
                 ? "试试更换关键词或切换顶部分类筛选"
-                : `在任意应用中复制文本、链接、图片或文件，按 ${settings.hotkey} 随时呼出`}
+                : settings.hotkey
+                  ? `在任意应用中复制文本、链接、图片或文件，按 ${settings.hotkey} 随时呼出`
+                  : "在任意应用中复制文本、链接、图片或文件，用托盘图标随时呼出"}
             </div>
           </div>
         ) : (

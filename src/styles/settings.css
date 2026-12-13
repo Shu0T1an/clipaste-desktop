@@ -663,3 +663,23 @@
   box-shadow: 0 6px 16px rgba(77, 128, 232, 0.28);
   flex-shrink: 0;
 }
+
+/* v1.2 V-F6: no registered global shortcut → visible warning next to the recorder. */
+.hotkey-warning {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(180, 83, 9, 0.28);
+  background: rgba(245, 158, 11, 0.14);
+  color: #9a4b0a;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+/* v1.2 V-F6: no shortcut registered — the recorder shows this instead of a blank pill. */
+.keycap-empty {
+  color: rgba(120, 113, 108, 0.9);
+  font-size: 11.5px;
+  font-weight: 500;
+}

@@ -43,6 +43,42 @@ pub fn is_windows_dark_theme() -> bool {
     }
 }
 
+/// Whether the OS "transparency effects" personalization toggle is on.
+///
+/// When it is off the acrylic material degrades to a flat color; the platform
+/// layer only *reports* that (see `Appearance::material_support`), the actual
+/// fallback palette stays in the UI layer.
+pub fn transparency_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return true;
+        }
+        let mut val: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let mut reg_type = REG_DWORD;
+        let ok = RegQueryValueExW(
+            hkey,
+            w!("EnableTransparency"),
+            None,
+            Some(&mut reg_type),
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        !ok || val != 0
+    }
+}
+
 /// Autostart value name written by this build (matches the product name).
 const AUTOSTART_VALUE: &str = "Clipaste";
 /// Autostart value names written by earlier builds, newest first:
@@ -123,6 +159,32 @@ pub fn migrate_legacy_launch_at_login(enabled: bool) -> Result<(), String> {
         let _ = RegCloseKey(hkey);
     }
     res
+}
+
+/// Read whether this build's autostart value currently exists in `HKCU\...\Run`,
+/// i.e. the real Windows state rather than the persisted setting.
+pub fn is_launch_at_login_enabled() -> bool {
+    let Ok(hkey) = open_run_key(KEY_QUERY_VALUE) else {
+        return false;
+    };
+    let name = wide(AUTOSTART_VALUE);
+    let mut reg_type = REG_SZ;
+    let mut size: u32 = 0;
+    let exists = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut size),
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    exists
 }
 
 pub fn open_directory_in_explorer(path: &Path) -> Result<(), String> {

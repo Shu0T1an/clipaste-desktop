@@ -6,35 +6,25 @@ mod storage;
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
-use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
-    INFINITE,
-};
 
 use crate::models::{
     AppSettings, ClipboardItem, IgnoredApp, PasteResult, QueryParams, StorageStats,
 };
-use crate::platform::clipboard::{
-    capture_if_changed, read_current_clipboard, rebind_global_hotkey,
-    start_clipboard_and_hotkey_thread, write_item_to_clipboard, MonitorEvent,
+use crate::platform::{
+    Appearance, Autostart, CapabilitySet, ClipboardIo, ClipboardWatch, ForegroundHandle,
+    HotkeyHost, MonitorEvent, PanelPlacement, PasteReason, Paster, Platform, SingleInstance,
+    SourceApp, WatchContext,
 };
-use crate::platform::paste::hide_restore_and_paste;
-use crate::platform::system::{
-    is_windows_dark_theme, migrate_legacy_launch_at_login, open_directory_in_explorer,
-    pick_executable_dialog, set_launch_at_login,
-};
-use crate::platform::vibrancy::apply_acrylic;
-use crate::platform::window_pos::{get_foreground_hwnd_raw, hide_panel_hwnd, show_bottom_panel};
 use crate::storage::{DataDirMigration, Storage};
 
 pub struct AppState {
@@ -46,8 +36,164 @@ pub struct AppState {
     pub tray_icon: Mutex<Option<TrayIcon>>,
     pub panel_visible: Arc<AtomicBool>,
     pub last_shown_ms: Arc<AtomicI64>,
-    pub previous_hwnd: Arc<AtomicIsize>,
-    pub panel_hwnd: Arc<AtomicIsize>,
+    /// Opaque handle of the window that had focus before the panel was shown.
+    pub previous_handle: Arc<AtomicIsize>,
+    /// Opaque handle of our own panel window (0 until it is first shown).
+    pub panel_handle: Arc<AtomicIsize>,
+    /// Deadline (epoch ms) of the "copied, press Ctrl+V" hint; 0 = inactive.
+    /// v1.2 V-F1: while this is active the panel stays visible but unfocused.
+    pub hint_until_ms: Arc<AtomicI64>,
+    /// Bumped whenever a hint starts or is cancelled so stale timers are inert.
+    pub hint_token: Arc<AtomicU64>,
+    /// V-F6: visible warning when no global hotkey could be registered.
+    pub hotkey_warning: Arc<Mutex<Option<String>>>,
+}
+
+/// `get_hotkey_status()` payload (V-F6: never claims an unregistered shortcut).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HotkeyStatus {
+    registered: Option<String>,
+    warning: Option<String>,
+    candidates: Vec<String>,
+}
+
+/// User-facing message when every hotkey candidate failed (V-F6).
+fn hotkey_unavailable_message(tried: &[String]) -> String {
+    if tried.is_empty() {
+        "当前平台没有可用的全局快捷键，请到「设置 → 快捷键」里检查。".to_string()
+    } else {
+        format!(
+            "全局快捷键注册失败：{} 均被其他程序占用，本次运行没有可用的呼出快捷键，请到「设置 → 快捷键」里换一个组合键。",
+            tried.join("、")
+        )
+    }
+}
+
+/// How long the "copied, press Ctrl+V" hint keeps the panel visible (v1.2 V-F1).
+/// The default path must stay exactly this value: the test hook below may only
+/// *stretch* the grace window, never replace it.
+const COPY_HINT_DURATION_MS: i64 = 900;
+
+/// 仅用于手工测试：覆盖提示条宽限时长（正常运行时不要设置）。
+const COPY_HINT_ENV: &str = "CLIPASTE_COPY_HINT_MS";
+
+/// Parse the test-only override. Invalid / missing values keep the product
+/// default, so `CLIPASTE_COPY_HINT_MS` can never change the normal path.
+fn parse_copy_hint_ms(raw: Option<&str>) -> (i64, bool) {
+    match raw.map(str::trim) {
+        Some(value) => match value.parse::<i64>() {
+            Ok(ms) if ms > 0 => (ms, true),
+            _ => (COPY_HINT_DURATION_MS, false),
+        },
+        None => (COPY_HINT_DURATION_MS, false),
+    }
+}
+
+/// 仅用于手工测试：`CLIPASTE_COPY_HINT_MS`（合法正整数）拉长宽限时长。
+fn copy_hint_duration_ms() -> (i64, bool) {
+    parse_copy_hint_ms(std::env::var(COPY_HINT_ENV).ok().as_deref())
+}
+
+/// Hint text of the auto-paste-disabled flow, per platform key symbol.
+fn copy_hint_text() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "已复制，请按 ⌘V 粘贴"
+    } else {
+        "已复制，请按 Ctrl+V 粘贴"
+    }
+}
+
+fn hint_active(state: &AppState) -> bool {
+    hint_key_should_hide(
+        state.hint_until_ms.load(Ordering::SeqCst),
+        Utc::now().timestamp_millis(),
+    )
+}
+
+/// Whether a real key press during the "copied, press Ctrl+V" grace window has
+/// to hide the panel (v1.2 V-F1).
+///
+/// Pure on purpose: it only compares the deadline against "now", both epoch
+/// milliseconds. `0` means the hint was already cancelled (any hide path bumps
+/// `hint_token` and zeroes the deadline), and a press at/after the deadline is a
+/// normal key press belonging to the target application — the grace timer owns
+/// that transition. Keeping the predicate here is what makes the online call
+/// sites and the unit test the *same* judgement.
+fn hint_key_should_hide(hint_until_ms: i64, now_ms: i64) -> bool {
+    hint_until_ms != 0 && now_ms < hint_until_ms
+}
+
+/// Cancel a pending hint (any hide path, any new summon).
+fn clear_copy_hint(state: &AppState) {
+    state.hint_until_ms.store(0, Ordering::SeqCst);
+    state.hint_token.fetch_add(1, Ordering::SeqCst);
+    platform::stop_key_watcher();
+}
+
+/// Start the grace window *before* the focus is handed to the target window, so
+/// the panel's own `Focused(false)` auto-hide stands down for the duration.
+fn begin_copy_hint_grace(state: &AppState, grace_ms: i64) -> u64 {
+    let token = state.hint_token.fetch_add(1, Ordering::SeqCst) + 1;
+    let until = Utc::now().timestamp_millis() + grace_ms;
+    state.hint_until_ms.store(until, Ordering::SeqCst);
+    token
+}
+
+/// v1.2 V-F1: keep the panel visible for `COPY_HINT_DURATION_MS` while the
+/// target app owns the keyboard. Any real key press, a click (which focuses the
+/// panel) or a re-summon hides it immediately; the timer is only a safety net.
+fn publish_copy_hint(app: &AppHandle, state: &AppState, token: u64, grace_ms: i64) {
+    let _ = app.emit(
+        "panel:copy-hint",
+        serde_json::json!({
+            "text": copy_hint_text(),
+            "durationMs": grace_ms,
+        }),
+    );
+
+    let key_token = Arc::clone(&state.hint_token);
+    let key_app = app.clone();
+    let watching = platform::start_key_watcher(Box::new(move || {
+        if key_token.load(Ordering::SeqCst) == token {
+            let handle = key_app.clone();
+            let _ = key_app.run_on_main_thread(move || {
+                let state = handle.state::<AppState>();
+                if hint_key_should_hide(
+                    state.hint_until_ms.load(Ordering::SeqCst),
+                    Utc::now().timestamp_millis(),
+                ) {
+                    hide_panel_internal(&handle, true);
+                }
+            });
+        }
+    }));
+    if !watching {
+        eprintln!("[clipaste] 当前平台无法监听按键，复制提示将只等 900ms 自动隐藏");
+    }
+
+    let timer_token = Arc::clone(&state.hint_token);
+    let timer_app = app.clone();
+    std::thread::Builder::new()
+        .name("clipaste-copy-hint".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(grace_ms as u64));
+            if timer_token.load(Ordering::SeqCst) != token {
+                return;
+            }
+            let handle = timer_app.clone();
+            let _ = timer_app.run_on_main_thread(move || {
+                if handle
+                    .state::<AppState>()
+                    .hint_until_ms
+                    .load(Ordering::SeqCst)
+                    != 0
+                {
+                    hide_panel_internal(&handle, true);
+                }
+            });
+        })
+        .ok();
 }
 
 fn build_ignored_set(apps: &[IgnoredApp]) -> HashSet<String> {
@@ -66,67 +212,102 @@ fn build_ignored_set(apps: &[IgnoredApp]) -> HashSet<String> {
     set
 }
 
-fn ensure_single_instance_or_activate() -> bool {
-    unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\ClipasteSingleInstanceMutex"));
-        if handle.is_err() {
-            return true;
+/// v1.2 V-F2 + V-F6: which hotkey the persisted settings have to be rewritten to.
+///
+/// - a registered shortcut wins (the fallback case): persist it;
+/// - nothing registered but candidates *were* tried (all occupied): persist an
+///   empty value, so `get_settings` / the settings UI say "no shortcut" instead
+///   of showing a combination that does not work (QA's ①② must not lie);
+/// - no candidates at all (platform has no hotkey support): leave the setting.
+fn hotkey_rewrite(
+    persisted: &str,
+    effective: Option<&str>,
+    candidates: &[String],
+) -> Option<String> {
+    if let Some(effective) = effective {
+        let effective = effective.trim();
+        if effective.is_empty() || effective == persisted.trim() {
+            return None;
         }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(evt) = OpenEventW(
-                EVENT_MODIFY_STATE,
-                false,
-                w!("Local\\ClipasteActivateEvent"),
-            ) {
-                let _ = SetEvent(evt);
-            }
-            return false;
-        }
-        true
+        return Some(effective.to_string());
+    }
+    if candidates.is_empty() || persisted.is_empty() {
+        return None;
+    }
+    Some(String::new())
+}
+
+/// The one write-back line of a startup: the value that was rejected and the
+/// value that took over, both in the same line (acceptance line 1).
+///
+/// Printed only where `hotkey_rewrite` actually rewrites the persisted value and
+/// the save succeeded, so it is never emitted for a shortcut that is already
+/// correct (acceptance line 2) and never more than once per startup (line 4).
+fn hotkey_rewrite_log(persisted: &str, next: &str) -> String {
+    if next.trim().is_empty() {
+        format!(
+            "[clipaste] 全局快捷键 {persisted} 无法解析或被占用，已回写为空值（本次运行没有可用热键）"
+        )
+    } else if persisted.trim().is_empty() {
+        format!("[clipaste] 未持久化可用热键，已回写为生效值 {next}")
+    } else {
+        format!("[clipaste] 全局快捷键 {persisted} 无法解析或被占用，已回写为生效值 {next}")
     }
 }
 
-fn spawn_activate_watcher(app: AppHandle) {
-    std::thread::Builder::new()
-        .name("clipaste-activate-watcher".to_string())
-        .spawn(move || unsafe {
-            let Ok(evt) = CreateEventW(None, false, false, w!("Local\\ClipasteActivateEvent"))
-            else {
-                return;
-            };
-            loop {
-                if WaitForSingleObject(evt, INFINITE) == WAIT_OBJECT_0 {
-                    let handle = app.clone();
-                    let _ = app.run_on_main_thread(move || {
-                        show_panel_internal(&handle, None);
-                    });
-                } else {
-                    break;
-                }
-            }
-        })
-        .ok();
+/// The startup write-back decision point: the value to persist plus the one log
+/// line to print, or `None` = "touch neither the DB nor the log".
+///
+/// Both the save and the log sit behind this single `Option`, so:
+/// - a start whose persisted value already is the effective one does nothing
+///   (acceptance line 2: idempotent, no second write, no write-back line);
+/// - the line always carries the rejected value *and* the value that took over
+///   (acceptance line 1);
+/// - the startup body calls this exactly once, outside every retry, and the
+///   self-heal path writes only on the round that really registered
+///   (acceptance line 4).
+fn hotkey_write_back(
+    persisted: &str,
+    effective: Option<&str>,
+    candidates: &[String],
+) -> Option<(String, String)> {
+    let next = hotkey_rewrite(persisted, effective, candidates)?;
+    let line = hotkey_rewrite_log(persisted, &next);
+    Some((next, line))
 }
 
 fn resolve_dark_mode(theme: &str) -> bool {
     match theme {
         "dark" => true,
         "light" => false,
-        _ => is_windows_dark_theme(),
+        _ => Platform.appearance().system_is_dark(),
     }
 }
 
-fn show_panel_internal(app: &AppHandle, captured_fg: Option<isize>) {
+fn window_handle_of(window: &tauri::WebviewWindow) -> Option<ForegroundHandle> {
+    // Interface v1.1: the handle helper is a `PanelPlacement` method, paired
+    // with `foreground()`, instead of a mod-level free function.
+    Platform.placement().window_handle(window)
+}
+
+pub(crate) fn show_panel_internal(app: &AppHandle, captured_fg: Option<ForegroundHandle>) {
     let state = app.state::<AppState>();
-    let panel_raw = state.panel_hwnd.load(Ordering::SeqCst);
-    let fg = captured_fg.unwrap_or_else(get_foreground_hwnd_raw);
-    if fg != 0 && fg != panel_raw {
-        state.previous_hwnd.store(fg, Ordering::SeqCst);
+    // A new summon always starts clean: no stacked copy hints.
+    clear_copy_hint(&state);
+
+    // Remember which app should receive the paste target. Validity is decided
+    // here, not in the platform layer: the platform only reports the raw
+    // foreground handle, the app knows its own panel handle and rejects it.
+    let panel_handle = state.panel_handle.load(Ordering::SeqCst);
+    if let Some(fg) = captured_fg.or_else(|| Platform.placement().foreground()) {
+        if fg.0 != 0 && fg.0 != panel_handle {
+            state.previous_handle.store(fg.0, Ordering::SeqCst);
+        }
     }
 
     // Catch up any missed clipboard change right before showing
     if !state.paused.load(Ordering::Relaxed) {
-        if let Some(new_item) = capture_if_changed(state.storage.icons_dir()) {
+        if let Some(new_item) = Platform.clipboard().capture_if_changed(state.storage.icons_dir()) {
             let (max_count, retention) = state
                 .settings
                 .lock()
@@ -143,22 +324,27 @@ fn show_panel_internal(app: &AppHandle, captured_fg: Option<isize>) {
     }
 
     if let Some(window) = app.get_webview_window("main") {
-        if let Ok(hwnd) = window.hwnd() {
-            let h = HWND(hwnd.0);
-            state.panel_hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
-            let is_dark = state
-                .settings
-                .lock()
-                .map(|s| resolve_dark_mode(&s.theme))
-                .unwrap_or(false);
-            let _ = window.show();
-            apply_acrylic(h, is_dark);
-            show_bottom_panel(h);
-            let _ = window.set_focus();
-            state.last_shown_ms.store(Utc::now().timestamp_millis(), Ordering::SeqCst);
-            state.panel_visible.store(true, Ordering::SeqCst);
-            let _ = window.emit("panel:shown", ());
+        if let Some(handle) = window_handle_of(&window) {
+            state.panel_handle.store(handle.0, Ordering::SeqCst);
         }
+        let is_dark = state
+            .settings
+            .lock()
+            .map(|s| resolve_dark_mode(&s.theme))
+            .unwrap_or(false);
+        let _ = window.show();
+        // Material failures must never prevent the panel from showing.
+        let _ = Platform
+            .appearance()
+            .apply_window_material(&window, is_dark);
+        let rect = Platform.placement().panel_rect();
+        let _ = Platform.placement().show_panel(&window, rect);
+        let _ = window.set_focus();
+        state
+            .last_shown_ms
+            .store(Utc::now().timestamp_millis(), Ordering::SeqCst);
+        state.panel_visible.store(true, Ordering::SeqCst);
+        let _ = window.emit("panel:shown", ());
     }
 }
 
@@ -167,19 +353,19 @@ fn hide_panel_internal(app: &AppHandle, force: bool) {
     if !force && state.pinned.load(Ordering::Relaxed) {
         return;
     }
+    // v1.2 V-F1: every hide path cancels the pending copy hint.
+    clear_copy_hint(&state);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
-        if let Ok(hwnd) = window.hwnd() {
-            hide_panel_hwnd(HWND(hwnd.0));
-        }
+        Platform.placement().hide_panel(&window);
         state.panel_visible.store(false, Ordering::SeqCst);
         let _ = window.emit("panel:hidden", ());
     }
 }
 
-fn toggle_panel_internal(app: &AppHandle, captured_fg: Option<isize>) {
+fn toggle_panel_internal(app: &AppHandle, captured_fg: Option<ForegroundHandle>) {
     let state = app.state::<AppState>();
-    if state.panel_visible.load(Ordering::SeqCst) {
+    if state.panel_visible.load(Ordering::SeqCst) || hint_active(&state) {
         hide_panel_internal(app, true);
     } else {
         show_panel_internal(app, captured_fg);
@@ -232,31 +418,66 @@ fn paste_item(
         item.plain_text = Some(paths_text);
     }
 
-    write_item_to_clipboard(&item, state.storage.attachments_dir())?;
+    Platform
+        .clipboard()
+        .write_item(&item, state.storage.attachments_dir())
+        .map_err(|error| error.message)?;
     if move_to_top {
         if let Ok(Some(updated)) = state.storage.touch_item(&id) {
             let _ = app.emit("clipboard:updated", updated);
         }
     }
 
-    let panel_raw = state.panel_hwnd.load(Ordering::SeqCst);
-    let target_raw = state.previous_hwnd.load(Ordering::SeqCst);
+    let target = state.previous_handle.load(Ordering::SeqCst);
+    let target = if target == 0 {
+        None
+    } else {
+        Some(ForegroundHandle(target))
+    };
+
+    if !auto_paste {
+        // v1.2 V-F1: instead of hiding at once, hand the keyboard back to the
+        // target app, keep the panel visible for 900ms and show the copy hint.
+        // Falls back to the old immediate hide when there is no target window
+        // to give the focus to (nothing could receive the user's Ctrl+V).
+        let (grace_ms, grace_from_env) = copy_hint_duration_ms();
+        eprintln!(
+            "[clipaste] hint grace = {grace_ms}ms ({})",
+            if grace_from_env {
+                "env CLIPASTE_COPY_HINT_MS"
+            } else {
+                "default"
+            }
+        );
+        let grace_state = app.state::<AppState>();
+        let hint_token = begin_copy_hint_grace(&grace_state, grace_ms);
+        if platform::restore_focus(target) {
+            publish_copy_hint(&app, &grace_state, hint_token, grace_ms);
+        } else {
+            eprintln!("[clipaste] 无法把焦点交还目标窗口，复制提示改为直接隐藏面板");
+            clear_copy_hint(&grace_state);
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.hide();
+            }
+            state.panel_visible.store(false, Ordering::SeqCst);
+            let _ = app.emit("panel:hidden", ());
+        }
+        return Ok(PasteResult {
+            pasted: false,
+            copied: true,
+            message: Some("已写入剪贴板（自动粘贴已关闭）".to_string()),
+            // Contract v1.1: `pasted == false` always carries a reason.
+            reason: Some(PasteReason::AutoPasteDisabled),
+        });
+    }
+
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
     state.panel_visible.store(false, Ordering::SeqCst);
     let _ = app.emit("panel:hidden", ());
 
-    if !auto_paste {
-        return Ok(PasteResult {
-            pasted: false,
-            copied: true,
-            message: Some("已写入剪贴板（自动粘贴已关闭）".to_string()),
-        });
-    }
-
-    let result = hide_restore_and_paste(panel_raw, target_raw);
-    Ok(result)
+    Ok(Platform.paste().paste_to_focus(None, target))
 }
 
 #[tauri::command]
@@ -265,7 +486,10 @@ fn copy_item(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<b
         .storage
         .get_item(&id)?
         .ok_or_else(|| "记录不存在".to_string())?;
-    write_item_to_clipboard(&item, state.storage.attachments_dir())?;
+    Platform
+        .clipboard()
+        .write_item(&item, state.storage.attachments_dir())
+        .map_err(|error| error.message)?;
     let move_to_top = state
         .settings
         .lock()
@@ -346,12 +570,28 @@ fn update_settings(
 
     // 1. Rebind global hotkey if changed
     if prev.hotkey != settings.hotkey {
-        rebind_global_hotkey(&settings.hotkey)?;
+        Platform
+            .hotkey()
+            .set_shortcut(&settings.hotkey)
+            .map_err(|error| error.message)?;
+        // V-F6: after a successful (rollback-protected) rebind the status has to
+        // reflect what is really registered.
+        let registered = Platform.hotkey().current_shortcut();
+        if let Ok(mut guard) = state.hotkey_warning.lock() {
+            *guard = if registered.is_none() {
+                Some(hotkey_unavailable_message(&platform::hotkey_candidates_tried()))
+            } else {
+                None
+            };
+        }
     }
 
-    // 2. Apply Launch at Login in Windows registry if changed
+    // 2. Apply Launch at Login in the OS if changed
     if prev.launch_at_login != settings.launch_at_login {
-        set_launch_at_login(settings.launch_at_login)?;
+        Platform
+            .autostart()
+            .set_launch_at_login(settings.launch_at_login)
+            .map_err(|error| error.message)?;
     }
 
     // 3. Persist settings to SQLite
@@ -391,12 +631,13 @@ fn update_settings(
         *guard = settings.clone();
     }
 
-    let panel_raw = state.panel_hwnd.load(Ordering::SeqCst);
-    if panel_raw != 0 {
-        apply_acrylic(
-            HWND(panel_raw as *mut std::ffi::c_void),
-            resolve_dark_mode(&settings.theme),
-        );
+    // Re-apply the material only once the panel window has been shown at least.
+    if state.panel_handle.load(Ordering::SeqCst) != 0 {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = Platform
+                .appearance()
+                .apply_window_material(&window, resolve_dark_mode(&settings.theme));
+        }
     }
 
     let _ = app.emit("settings:changed", settings.clone());
@@ -409,18 +650,38 @@ fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, String>
 }
 
 #[tauri::command]
+fn get_platform_capabilities() -> CapabilitySet {
+    platform::capabilities()
+}
+
+/// V-F6: the shortcut that is really registered plus a visible warning when
+/// nothing could be registered.
+#[tauri::command]
+fn get_hotkey_status(state: State<'_, AppState>) -> HotkeyStatus {
+    HotkeyStatus {
+        registered: Platform.hotkey().current_shortcut(),
+        warning: state.hotkey_warning.lock().ok().and_then(|guard| guard.clone()),
+        candidates: platform::hotkey_candidates_tried(),
+    }
+}
+
+#[tauri::command]
 fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
-    open_directory_in_explorer(state.storage.data_dir())
+    Platform
+        .source_app()
+        .reveal_in_file_manager(state.storage.data_dir())
+        .map_err(|error| error.message)
 }
 
 #[tauri::command]
 fn pick_ignored_app(app: AppHandle) -> Option<IgnoredApp> {
     let owner = app
         .get_webview_window("settings")
-        .and_then(|w| w.hwnd().ok())
-        .map(|h| h.0 as isize)
-        .unwrap_or(0);
-    pick_executable_dialog(owner).map(|(name, exe_path)| IgnoredApp { name, exe_path })
+        .and_then(|window| window_handle_of(&window));
+    Platform
+        .source_app()
+        .pick_app(owner)
+        .map(|(name, exe_path)| IgnoredApp { name, exe_path })
 }
 
 #[tauri::command]
@@ -440,10 +701,6 @@ fn quit_app(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if !ensure_single_instance_or_activate() {
-        return;
-    }
-
     let storage = Arc::new(Storage::open_default().expect("failed to initialize Clipaste storage"));
     let mut initial_settings = storage.get_settings();
 
@@ -453,7 +710,7 @@ pub fn run() {
         storage.data_dir_migration(),
         DataDirMigration::Migrated { .. }
     ) {
-        if let Err(e) = migrate_legacy_launch_at_login(initial_settings.launch_at_login) {
+        if let Err(e) = platform::migrate_legacy_autostart(initial_settings.launch_at_login) {
             eprintln!("[clipaste] 更新开机自启注册表失败: {e}");
         }
     }
@@ -479,7 +736,16 @@ pub fn run() {
     let setup_paused = Arc::clone(&paused);
     let setup_ignored = Arc::clone(&ignored_exes);
 
-    tauri::Builder::default()
+    // Kept for the startup-failure log (V-F4): the storage itself moves into
+    // the managed state below.
+    let data_dir_for_log = storage.data_dir().to_path_buf();
+    install_panic_hook(&data_dir_for_log);
+
+    // v1.2 V-F4: Tauri panics internally when WebView2 cannot be created
+    // (`WebView2 error: WindowsError(HRESULT(0x8007139F))`). Catch it so the
+    // user gets a readable message plus a log path instead of a backtrace.
+    let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tauri::Builder::default()
         .manage(AppState {
             storage,
             settings: Mutex::new(initial_settings),
@@ -489,8 +755,11 @@ pub fn run() {
             tray_icon: Mutex::new(None),
             panel_visible: Arc::new(AtomicBool::new(false)),
             last_shown_ms: Arc::new(AtomicI64::new(0)),
-            previous_hwnd: Arc::new(AtomicIsize::new(0)),
-            panel_hwnd: Arc::new(AtomicIsize::new(0)),
+            previous_handle: Arc::new(AtomicIsize::new(0)),
+            panel_handle: Arc::new(AtomicIsize::new(0)),
+            hint_until_ms: Arc::new(AtomicI64::new(0)),
+            hint_token: Arc::new(AtomicU64::new(0)),
+            hotkey_warning: Arc::new(Mutex::new(None)),
         })
         .register_uri_scheme_protocol("clipaste", move |_ctx, request| {
             let path = request.uri().path().trim_start_matches('/');
@@ -525,6 +794,8 @@ pub fn run() {
             get_resolved_theme,
             update_settings,
             get_storage_stats,
+            get_platform_capabilities,
+            get_hotkey_status,
             open_data_dir,
             pick_ignored_app,
             open_settings,
@@ -533,9 +804,23 @@ pub fn run() {
         ])
         .on_window_event(|window, event| match window.label() {
             "main" => match event {
+                WindowEvent::Focused(true) => {
+                    // v1.2 V-F1: clicking the panel during the copy hint
+                    // dismisses it immediately.
+                    let app = window.app_handle();
+                    let state = app.state::<AppState>();
+                    if hint_active(&state) {
+                        hide_panel_internal(app, true);
+                    }
+                }
                 WindowEvent::Focused(false) => {
                     let app = window.app_handle();
                     let state = app.state::<AppState>();
+                    // The hint hands the focus to the target app on purpose;
+                    // its own timer owns the hide in that case.
+                    if hint_active(&state) {
+                        return;
+                    }
                     let elapsed =
                         Utc::now().timestamp_millis() - state.last_shown_ms.load(Ordering::SeqCst);
                     if elapsed > 300 {
@@ -559,8 +844,14 @@ pub fn run() {
         .setup(move |app| {
             let app_handle = app.handle().clone();
 
+            // Single instance first: a secondary launch asks this process to
+            // show the panel and exits before any UI (tray/panel) is created.
+            Platform.single_instance().attach(app);
+
             // Capture current clipboard item on startup if available
-            if let Ok(Some(initial_item)) = read_current_clipboard(setup_storage.icons_dir()) {
+            if let Ok(Some(initial_item)) =
+                Platform.clipboard().read_current(setup_storage.icons_dir())
+            {
                 let state = app.state::<AppState>();
                 let (max_count, retention) = state
                     .settings
@@ -629,42 +920,398 @@ pub fn run() {
                 *guard = Some(tray);
             }
 
-            // Start dedicated Win32 clipboard + global hotkey listener
+            // Start the platform clipboard + global hotkey listener
             let listener_storage = Arc::clone(&setup_storage);
             let listener_app = app_handle.clone();
-            start_clipboard_and_hotkey_thread(
-                setup_paused,
-                setup_ignored,
-                initial_hotkey,
-                setup_storage.icons_dir().to_path_buf(),
-                move |event| match event {
-                    MonitorEvent::NewItem(new_item) => {
-                        let state = listener_app.state::<AppState>();
-                        let (max_count, retention) = state
-                            .settings
-                            .lock()
-                            .map(|s| (s.max_history_count, s.retention_period.clone()))
-                            .unwrap_or((500, "1m".to_string()));
-                        if let Ok(saved) =
-                            listener_storage.upsert_item_with_policy(new_item, max_count, &retention)
-                        {
-                            let _ = listener_app.emit("clipboard:new", saved);
+            Platform
+                .watch()
+                .start(WatchContext {
+                    paused: setup_paused,
+                    ignored_apps: setup_ignored,
+                    icons_dir: setup_storage.icons_dir().to_path_buf(),
+                    // Contract v1.1: the persisted shortcut travels with the
+                    // context instead of relying on `set_shortcut()` running
+                    // first. `set_shortcut` stays legal before and after start.
+                    initial_shortcut: Some(initial_hotkey.clone()),
+                    on_event: Box::new(move |event| match event {
+                        MonitorEvent::NewItem(new_item) => {
+                            let state = listener_app.state::<AppState>();
+                            let (max_count, retention) = state
+                                .settings
+                                .lock()
+                                .map(|s| (s.max_history_count, s.retention_period.clone()))
+                                .unwrap_or((500, "1m".to_string()));
+                            if let Ok(saved) = listener_storage.upsert_item_with_policy(
+                                new_item,
+                                max_count,
+                                &retention,
+                            ) {
+                                let _ = listener_app.emit("clipboard:new", saved);
+                            }
                         }
-                    }
-                    MonitorEvent::HotkeyPressed { foreground_hwnd } => {
-                        let handle = listener_app.clone();
-                        let _ = listener_app.run_on_main_thread(move || {
-                            toggle_panel_internal(&handle, Some(foreground_hwnd));
-                        });
-                    }
-                },
-            )?;
+                        MonitorEvent::HotkeyPressed { foreground } => {
+                            let handle = listener_app.clone();
+                            let _ = listener_app.run_on_main_thread(move || {
+                                toggle_panel_internal(&handle, foreground);
+                            });
+                        }
+                    }),
+                })
+                .map_err(|error| error.message)?;
 
-            spawn_activate_watcher(app_handle.clone());
+            // v1.2 V-F2: when the platform had to fall back to the default
+            // shortcut (invalid or conflicting persisted value), write the
+            // effective value back so `get_settings` and the settings window
+            // never show a shortcut that is not the one in use.
+            let state = app.state::<AppState>();
+            let persisted_hotkey = state
+                .settings
+                .lock()
+                .map(|current| current.hotkey.clone())
+                .unwrap_or_default();
+            let effective_hotkey = Platform.hotkey().current_shortcut();
+            let tried_hotkeys = platform::hotkey_candidates_tried();
+            if effective_hotkey.is_none() {
+                // V-F6: nothing is registered, so nothing may be claimed. Tell
+                // the user instead of leaving a dead shortcut behind.
+                let message = hotkey_unavailable_message(&tried_hotkeys);
+                eprintln!("[clipaste] {message}");
+                if let Ok(mut guard) = state.hotkey_warning.lock() {
+                    *guard = Some(message.clone());
+                }
+                let _ = app_handle.emit("hotkey:unavailable", serde_json::json!({
+                    "message": message,
+                    "candidates": tried_hotkeys,
+                }));
+            }
+            if let Some((next_hotkey, rewrite_log)) =
+                hotkey_write_back(&persisted_hotkey, effective_hotkey.as_deref(), &tried_hotkeys)
+            {
+                // Acceptance line 1: one line carrying both the rejected value and
+                // the value that takes over. Emitted only when the write-back
+                // happens and the save worked, i.e. not on a restart whose persisted
+                // value is already the effective one (line 2) and not more than once
+                // per start (line 4).
+                let snapshot = state
+                    .settings
+                    .lock()
+                    .map(|mut current| {
+                        current.hotkey = next_hotkey;
+                        current.clone()
+                    })
+                    .unwrap_or_default();
+                match setup_storage.save_settings(&snapshot) {
+                    Ok(()) => eprintln!("{rewrite_log}"),
+                    Err(error) => eprintln!("[clipaste] 保存回退后的快捷键失败: {error}"),
+                }
+                if let Ok(mut guard) = state.settings.lock() {
+                    *guard = snapshot.clone();
+                }
+                let _ = app_handle.emit("settings:changed", snapshot);
+            }
+
+            // v1.2 V-F6 self-heal: when every candidate was occupied the listener
+            // keeps retrying the same table every ~2s. As soon as one really
+            // registers, adopt it here: drop the visible warning, rewrite the
+            // persisted value to the shortcut that works, and reuse the existing
+            // `settings:changed` event so the panel and the settings page show the
+            // truth without a restart. No new UI.
+            let recovery_app = app_handle.clone();
+            platform::set_hotkey_recovery_hook(Box::new(move |shortcut: &str| {
+                let shortcut = shortcut.trim().to_string();
+                if shortcut.is_empty() {
+                    return;
+                }
+                let app = recovery_app.clone();
+                let _ = std::thread::Builder::new()
+                    .name("clipaste-hotkey-heal".to_string())
+                    .spawn(move || {
+                        let state = app.state::<AppState>();
+                        if let Ok(mut guard) = state.hotkey_warning.lock() {
+                            *guard = None;
+                        }
+                        let Ok(mut snapshot) = state.settings.lock().map(|s| s.clone()) else {
+                            return;
+                        };
+                        if snapshot.hotkey.trim().is_empty() {
+                            // The V-F6 "no usable shortcut" marker is exactly what
+                            // has to be rewritten to the combination that works now.
+                            snapshot.hotkey = shortcut.clone();
+                        } else if snapshot.hotkey != shortcut {
+                            // A combination the user picked meanwhile wins; it is
+                            // already persisted, only the registration changed.
+                            eprintln!(
+                                "[clipaste] 全局快捷键 {shortcut} 已自愈，但设置里是 {}，保留用户设置",
+                                snapshot.hotkey
+                            );
+                        }
+                        if let Err(error) = state.storage.save_settings(&snapshot) {
+                            eprintln!("[clipaste] 自愈后保存快捷键失败: {error}");
+                        }
+                        if let Ok(mut guard) = state.settings.lock() {
+                            *guard = snapshot.clone();
+                        }
+                        let _ = app.emit("settings:changed", snapshot);
+                    });
+            }));
+
             show_panel_internal(&app_handle, None);
 
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while running Clipaste");
+    }));
+
+    let failure = match run_result {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(format!("{error}")),
+        Err(payload) => Some(panic_payload_message(payload.as_ref())),
+    };
+
+    if let Some(detail) = failure {
+        report_startup_failure(&detail, &data_dir_for_log);
+        std::process::exit(1);
+    }
+}
+
+/// Directory the fatal-startup log is written under (known to the panic hook).
+static PANIC_LOG_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "未知内部错误".to_string()
+    }
+}
+
+/// v1.2 V-F4: replace the default panic output (backtrace soup, invisible in a
+/// windowed build) with one readable line that also lands in `logs/panic.log`.
+fn install_panic_hook(data_dir: &Path) {
+    let _ = PANIC_LOG_DIR.set(data_dir.to_path_buf());
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|location| location.to_string())
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let line = format!(
+            "[clipaste] 内部错误：{}（位置 {location}）",
+            panic_payload_message(info.payload())
+        );
+        eprintln!("{line}");
+        if let Some(dir) = PANIC_LOG_DIR.get() {
+            let log_dir = dir.join("logs");
+            let _ = fs::create_dir_all(&log_dir);
+            if let Ok(mut file) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_dir.join("panic.log"))
+            {
+                let _ = writeln!(file, "[{}] {line}", Utc::now().to_rfc3339());
+            }
+        }
+    }));
+}
+
+/// Surface a fatal startup failure readably and leave a log the user can send
+/// us (v1.2 V-F4).
+fn report_startup_failure(detail: &str, data_dir: &Path) {
+    let log_dir = data_dir.join("logs");
+    let log_path = log_dir.join("startup-error.log");
+    let log_body = format!(
+        "[{}] Clipaste 启动失败\n\
+         error: {detail}\n\
+         os: {}\n\
+         exe: {}\n\
+         webview2_additional_args: {:?}\n",
+        Utc::now().to_rfc3339(),
+        std::env::consts::OS,
+        std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "<unknown>".to_string()),
+        std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok(),
+    );
+    if let Err(write_error) =
+        fs::create_dir_all(&log_dir).and_then(|_| fs::write(&log_path, log_body))
+    {
+        eprintln!("[clipaste] 写入启动失败日志失败: {write_error}");
+    }
+
+    let log_path_display = log_path.display();
+    let lower = detail.to_ascii_lowercase();
+    let looks_like_webview = lower.contains("webview") || lower.contains("wry") || detail.contains("0x8007");
+    let message = if looks_like_webview {
+        format!(
+            "无法启动内置浏览器组件（WebView2），请安装或修复 Microsoft Edge WebView2 Runtime。\n\n\
+             错误详情：{detail}\n\n\
+             日志文件（请把它贴给开发者）：{log_path_display}"
+        )
+    } else {
+        format!(
+            "Clipaste 启动失败，请重试或重新安装。\n\n\
+             错误详情：{detail}\n\n\
+             日志文件（请把它贴给开发者）：{log_path_display}"
+        )
+    };
+
+    eprintln!("[clipaste] {message}");
+    platform::fatal_error_dialog("Clipaste 启动失败", &message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_hint_text_uses_the_platform_key_symbol() {
+        let text = copy_hint_text();
+        assert!(text.starts_with("已复制，请按 "), "unexpected copy hint: {text}");
+        if cfg!(target_os = "macos") {
+            assert!(text.contains('⌘'), "macOS hint must use ⌘V: {text}");
+            assert!(!text.contains("Ctrl"), "macOS hint must not say Ctrl: {text}");
+        } else {
+            assert!(text.contains("Ctrl+V"), "Windows/Linux hint must use Ctrl+V: {text}");
+        }
+    }
+
+    #[test]
+    fn copy_hint_window_is_900ms_and_the_test_hook_cannot_change_the_default() {
+        assert_eq!(COPY_HINT_DURATION_MS, 900);
+        assert_eq!(parse_copy_hint_ms(None), (900, false));
+        assert_eq!(parse_copy_hint_ms(Some("   ")), (900, false));
+        assert_eq!(parse_copy_hint_ms(Some("abc")), (900, false));
+        assert_eq!(parse_copy_hint_ms(Some("0")), (900, false));
+        assert_eq!(parse_copy_hint_ms(Some("-5")), (900, false));
+        assert_eq!(parse_copy_hint_ms(Some("3000")), (3000, true));
+        assert_eq!(parse_copy_hint_ms(Some(" 10000 ")), (10000, true));
+    }
+
+    #[test]
+    fn a_key_press_inside_the_grace_window_hides_the_panel() {
+        // v1.2 V-F1: keeping the panel visible for the grace window is only half
+        // of it — a real key press during that window must hide it immediately
+        // (the global hook's LLKHF_INJECTED filter is untouched: injected keys
+        // never reach this predicate at all).
+        let until = 1_000_000i64;
+
+        // 1. Inside the grace window -> hide.
+        assert!(hint_key_should_hide(until, until - 1));
+        assert!(hint_key_should_hide(until, until - 900));
+        assert!(hint_key_should_hide(until, 1));
+
+        // 2. Grace already over -> the deadline/timer path owns the hide, a key
+        // press at or after it belongs to the target application.
+        assert!(!hint_key_should_hide(until, until));
+        assert!(!hint_key_should_hide(until, until + 1));
+        assert!(!hint_key_should_hide(until, until + 5_000));
+
+        // 3. Deadline cleared (cancelled / new summon / already hidden) -> there
+        // is nothing to hide any more.
+        assert!(!hint_key_should_hide(0, 0));
+        assert!(!hint_key_should_hide(0, until - 1));
+    }
+
+    #[test]
+    fn hotkey_rewrite_follows_the_effective_shortcut() {
+        let tried = vec!["Ctrl+Shift+V".to_string(), "Ctrl+Alt+V".to_string()];
+        // No fallback (persisted value is the one in use): nothing to write.
+        assert_eq!(
+            hotkey_rewrite("Ctrl+Shift+V", Some("Ctrl+Shift+V"), &tried),
+            None
+        );
+        // Fallback happened: the persisted value must be corrected (V-F2).
+        assert_eq!(
+            hotkey_rewrite("Ctrl+Shift+NotAKey", Some("Ctrl+Shift+V"), &tried),
+            Some("Ctrl+Shift+V".to_string())
+        );
+        // Blank effective value means "not registered".
+        assert_eq!(hotkey_rewrite("Ctrl+Alt+P", Some("   "), &tried), None);
+    }
+
+    #[test]
+    fn hotkey_rewrite_clears_a_shortcut_that_could_not_be_registered() {
+        let tried = vec![
+            "Ctrl+Shift+V".to_string(),
+            "Ctrl+Alt+V".to_string(),
+            "Alt+Shift+V".to_string(),
+        ];
+        // V-F6: all candidates failed -> settings must say "no shortcut",
+        // never a combination that does not work (QA evidence ①②).
+        assert_eq!(
+            hotkey_rewrite("Ctrl+Shift+V", None, &tried),
+            Some(String::new())
+        );
+        // Already empty: nothing to do.
+        assert_eq!(hotkey_rewrite("", None, &tried), None);
+        // Platform without hotkey support (skeleton): leave the setting alone.
+        assert_eq!(hotkey_rewrite("Ctrl+Shift+V", None, &[]), None);
+    }
+
+    #[test]
+    fn hotkey_write_back_is_idempotent_and_clears_an_unusable_persisted_value() {
+        let tried = vec![
+            "Ctrl+Shift+NotAKey".to_string(),
+            "Ctrl+Shift+V".to_string(),
+            "Ctrl+Alt+V".to_string(),
+        ];
+
+        // Start #1: the persisted value cannot be parsed, the default registers ->
+        // one line that quotes the rejected value and the value that took over
+        // (acceptance line 1).
+        assert_eq!(
+            hotkey_write_back("Ctrl+Shift+NotAKey", Some("Ctrl+Shift+V"), &tried),
+            Some((
+                "Ctrl+Shift+V".to_string(),
+                "[clipaste] 全局快捷键 Ctrl+Shift+NotAKey 无法解析或被占用，已回写为生效值 Ctrl+Shift+V"
+                    .to_string()
+            ))
+        );
+
+        // The value start #1 persisted is idempotent by construction: feeding the
+        // DB back in yields `None` = neither write nor line (acceptance line 2).
+        let persisted_after_start1 =
+            hotkey_rewrite("Ctrl+Shift+NotAKey", Some("Ctrl+Shift+V"), &tried)
+                .expect("start #1 writes back");
+        assert_eq!(
+            hotkey_write_back(&persisted_after_start1, Some("Ctrl+Shift+V"), &tried),
+            None,
+            "a second start must not write the DB again nor print a write-back line"
+        );
+        assert_eq!(
+            hotkey_write_back("Ctrl+Shift+V", Some("Ctrl+Shift+V"), &tried),
+            None,
+            "a correct persisted value must stay untouched"
+        );
+
+        // Unusable persisted value *and* every candidate occupied: the end state is
+        // "no shortcut", never the illegal string, so the next start cannot read it
+        // back and repeat the fallback (acceptance line 3).
+        let (cleared_value, cleared_line) =
+            hotkey_write_back("Ctrl+Shift+NotAKey", None, &tried)
+                .expect("all occupied + unusable value clears the persisted value");
+        assert_eq!(
+            cleared_value, "",
+            "the DB must end up empty, never with the illegal string"
+        );
+        assert_eq!(
+            cleared_line,
+            "[clipaste] 全局快捷键 Ctrl+Shift+NotAKey 无法解析或被占用，已回写为空值（本次运行没有可用热键）"
+        );
+        // The cleared value is stable: a further start with nothing registered
+        // does not write again.
+        assert_eq!(hotkey_write_back("", None, &tried), None);
+
+        // Next start with that empty value: the candidate table no longer contains
+        // the illegal string (see the candidate-table test), and once a candidate
+        // registers it is written back once.
+        assert_eq!(
+            hotkey_write_back("", Some("Ctrl+Shift+V"), &["Ctrl+Shift+V".to_string()]),
+            Some((
+                "Ctrl+Shift+V".to_string(),
+                "[clipaste] 未持久化可用热键，已回写为生效值 Ctrl+Shift+V".to_string()
+            ))
+        );
+    }
 }

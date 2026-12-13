@@ -27,6 +27,8 @@ chrono = { version = "0.4", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 
 [target.'cfg(windows)'.dependencies]
+# Single instance is Windows-only in M0: the mac/linux skeletons are not wired to it yet.
+tauri-plugin-single-instance = "2"
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::platform::types::PasteReason;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ContentType {
@@ -185,4 +187,8 @@ pub struct PasteResult {
     pub pasted: bool,
     pub copied: bool,
     pub message: Option<String>,
+    /// Why the paste did not happen. Only added by M0, never present on success,
+    /// so existing frontend code keeps working unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<PasteReason>,
 }

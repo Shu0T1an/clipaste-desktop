@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import {
   clearUnpinned,
+  getHotkeyStatus,
   getResolvedTheme,
   getSettings,
   getStorageStats,
@@ -185,13 +186,18 @@ function ShortcutRecorder({
         onClick={() => setRecording(true)}
         title="点击录制新快捷键（Esc 取消）"
       >
-        {recording
-          ? "请按下组合键…"
-          : tokens.map((k, idx) => (
-              <span key={idx} className="keycap">
-                {k === "Delete" ? "Del" : k}
-              </span>
-            ))}
+        {recording ? (
+          "请按下组合键…"
+        ) : tokens.length === 0 ? (
+          // v1.2 V-F6: nothing registered -> say so instead of an empty pill.
+          <span className="keycap-empty">未设置</span>
+        ) : (
+          tokens.map((k, idx) => (
+            <span key={idx} className="keycap">
+              {k === "Delete" ? "Del" : k}
+            </span>
+          ))
+        )}
       </button>
       <button
         type="button"
@@ -220,6 +226,9 @@ export const SettingsApp: React.FC = () => {
   const [stats, setStats] = useState<StorageStats | null>(null);
   const [selectedIgnoredPath, setSelectedIgnoredPath] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ text: string; error?: boolean } | null>(null);
+  // v1.2 V-F6: the shortcut that is really registered may differ from (or be
+  // missing compared to) the persisted setting; say so instead of lying.
+  const [hotkeyWarning, setHotkeyWarning] = useState<string | null>(null);
 
   const detailRef = useRef<HTMLElement>(null);
   const bannerTimer = useRef<number | null>(null);
@@ -232,6 +241,12 @@ export const SettingsApp: React.FC = () => {
 
   const refreshStats = useCallback(() => {
     getStorageStats().then(setStats).catch(console.error);
+  }, []);
+
+  const refreshHotkeyStatus = useCallback(() => {
+    getHotkeyStatus()
+      .then((status) => setHotkeyWarning(status.warning))
+      .catch(console.error);
   }, []);
 
   const syncThemeToDocument = useCallback(async (themeChoice: AppSettings["theme"], accent: string) => {
@@ -255,6 +270,11 @@ export const SettingsApp: React.FC = () => {
       .catch(console.error);
     refreshStats();
   }, [refreshStats, syncThemeToDocument]);
+
+  // v1.2 V-F6: keep the "no usable shortcut" warning in sync with reality.
+  useEffect(() => {
+    refreshHotkeyStatus();
+  }, [refreshHotkeyStatus, settings.hotkey]);
 
   useEffect(() => {
     let active = true;
@@ -599,6 +619,11 @@ export const SettingsApp: React.FC = () => {
                       onChange={(v) => applyPatch({ hotkey: v })}
                     />
                   </div>
+                  {hotkeyWarning && (
+                    <div className="hotkey-warning" role="alert">
+                      {hotkeyWarning}
+                    </div>
+                  )}
                 </div>
               </div>
 
